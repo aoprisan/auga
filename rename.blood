@@ -1,0 +1,270 @@
+/// Rename of locals and parameters. Any doubt is a refusal: a wrong edit is worse than none.
+namespace auga
+
+@derive(Eq, Show)
+pub struct Edit { pub from: u64, pub to: u64, pub text: str }
+
+/// Why a rename can't be done, in words for the user.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+/// The local named at byte `at`, as its declaration and the token under the cursor.
+@derive(Copy, Eq, Show)
+struct Target { id: u64, token: u64 }
+
+const NOT_LOCAL: str = "auga renames only locals and parameters"
+
+fn name_token(p: Page, at: u64) -> Option<u64> {
+    p.list.find_index { t => t.tok == .Name && t.from <= at && at <= t.to }
+}
+
+/// Where the name at byte `at` is, or `None` when there is no name.
+pub fn can_rename(index: Vec<Symbol>, src: str, at: u64) -> Option<(u64, u64)> fails { Refused } {
+    let p = Page.new(src)
+    let i = name_token(p, at) ?? { return .None }
+    let _ = target(p, index, i)?
+    .Some((p.list[i].from, p.list[i].to))
+}
+
+/// The edits that rename the local at byte `at` to `name`.
+pub fn rename(index: Vec<Symbol>, src: str, at: u64, name: str) -> Vec<Edit> fails { Refused } {
+    let p = Page.new(src)
+    let i = name_token(p, at) ?? { fail Refused { why: NOT_LOCAL.clone() } }
+    let it = target(p, index, i)?
+    let old = p.text(it.id)
+    if old == name { return [] }
+    check_name(old, name)?
+    for k in 0..p.list.len() {
+        if p.roles[k].what == .Local && spells(src, p.list[k], name) && declared_together(p, it.id, k) {
+            fail Refused { why: "`$name` is already declared here" }
+        }
+    }
+    // `Page<Page>` is refused by derives, so a type parameter needs a name of its own.
+    for k in item_token(p, it.id)..next_item(p, it.id) {
+        if is_upper(p.list[it.id]) && spells(src, p.list[k], name) { fail Refused { why: "`$name` is already used here" } }
+    }
+    // A layer's own locals share their names with its operations.
+    for k in item_token(p, it.id) + 1..next_item(p, it.id) {
+        if p.roles[k].what == .Hidden && spells(src, p.list[k], name) && spells(src, p.list[k - 1], "fn") {
+            fail Refused { why: "`$name` is already declared here" }
+        }
+    }
+    let edits: Vec<Edit> = []
+    for k in 0..p.list.len() {
+        if !is_local(p.roles[k]) || p.roles[k].id != it.id { continue }
+        let t = p.list[k]
+        let text = if p.roles[k].open == NOWHERE { name.clone() } else { "$old: $name" }
+        edits.push(Edit { from: t.from, to: t.to, text })
+    }
+    if !same_meaning(p, apply(src, edits), it.id, name) {
+        fail Refused { why: "`$name` already means something else where `$old` is used" }
+    }
+    edits
+}
+
+pub fn apply(src: str, edits: Vec<Edit>) -> str {
+    let out = ""
+    let done: u64 = 0
+    for e in edits {
+        out.push(src[done..e.from])
+        out.push(e.text)
+        done = e.to
+    }
+    out.push(src[done..src.len()])
+    out
+}
+
+fn target(p: Page, index: Vec<Symbol>, i: u64) -> Target fails { Refused } {
+    let role = p.roles[i]
+    if !is_local(role) { fail Refused { why: NOT_LOCAL.clone() } }
+    let name = p.text(i)
+    let start = item_token(p, role.id)
+    let end = next_item(p, role.id)
+    if !is_balanced(p, start, end) { fail Refused { why: "the brackets here don't match, so auga can't tell where `$name` is used" } }
+    for k in start..end {
+        // A bare name that is spelled the same and means nothing we know may be a use we missed.
+        if p.roles[k].what != .Free || !spells(p.src, p.list[k], name) || (k > 0 && p.is_dot(k - 1)) { continue }
+        if !is_known(p, index, k) { fail Refused { why: "auga can't tell what every `$name` here means" } }
+    }
+    check_parameter(p, role.id, start, name)?
+    Target { id: role.id, token: i }
+}
+
+/// Whether the path that starts at token `i` leads to something in the index.
+fn is_known(p: Page, index: Vec<Symbol>, i: u64) -> bool {
+    let j = i
+    loop {
+        if resolve(index, p.space, p.path(i, j)) is .Some(_) { return true }
+        if j + 2 >= p.list.len() || !p.is_dot(j + 1) || p.list[j + 2].tok != .Name { return false }
+        j += 2
+    }
+}
+
+fn starts_item(p: Page, i: u64) -> bool {
+    let t = p.list[i]
+    t.fresh && (t.from == 0 || p.src.byte(t.from - 1) == '\n') && (t.tok == .Name || is_mark(t, '@'))
+}
+
+fn item_token(p: Page, i: u64) -> u64 {
+    let k = i
+    while k > 0 && !starts_item(p, k) { k -= 1 }
+    k
+}
+
+fn next_item(p: Page, i: u64) -> u64 {
+    let k = i + 1
+    while k < p.list.len() && !starts_item(p, k) { k += 1 }
+    std.num.min(k, p.list.len())
+}
+
+fn is_balanced(p: Page, start: u64, end: u64) -> bool {
+    let open: Vec<u8> = []
+    for k in start..end {
+        let t = p.list[k]
+        if t.tok != .Mark { continue }
+        if t.byte == '(' || t.byte == '[' || t.byte == '{' { open.push(t.byte) }
+        if t.byte == ')' || t.byte == ']' || t.byte == '}' {
+            let want: u8 = if t.byte == ')' { '(' } else if t.byte == ']' { '[' } else { '{' }
+            let last = open.pop() ?? { return false }
+            if last != want { return false }
+        }
+    }
+    open.is_empty()
+}
+
+/// The token of the name of the function whose parameter is declared at token `id`.
+fn function_of(p: Page, id: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let k = id
+    while k > 0 {
+        k -= 1
+        let t = p.list[k]
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') { depth += 1 }
+        if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') {
+            if depth == 0 { break }
+            depth -= 1
+        }
+    }
+    if k == 0 || !is_mark(p.list[k], '(') { return .None }
+    k -= 1
+    if is_mark(p.list[k], '>') {
+        let angles: u64 = 0
+        while k > 0 {
+            if is_mark(p.list[k], '>') { angles += 1 }
+            if is_mark(p.list[k], '<') { angles -= 1 }
+            k -= 1
+            if angles == 0 { break }
+        }
+    }
+    if p.list[k].tok != .Name { return .None }
+    let from = p.path_start(k) ?? { return .None }
+    if from > 0 && spells(p.src, p.list[from - 1], "fn") { .Some(k) } else { .None }
+}
+
+/// Refuses a parameter whose name is also read from outside its function.
+fn check_parameter(p: Page, id: u64, start: u64, name: str) -> () fails { Refused } {
+    let f = function_of(p, id) ?? { return }
+    // Derives can turn these names into a wire format, or ask for them.
+    if p.roles[f].what == .Operation { fail Refused { why: "`$name` belongs to a service or trait, whose parameter names a derive may use" } }
+    // Attributes sit above the item, each at the start of a line.
+    let first = start
+    while first > 0 {
+        let before = item_token(p, first - 1)
+        if !is_mark(p.list[before], '@') { break }
+        first = before
+    }
+    let k = first
+    while k < f {
+        if is_mark(p.list[k], '@') {
+            let end = k + 1
+            while end + 2 < f && p.is_dot(end + 1) { end += 2 }
+            let dotted = end > k + 1
+            end += 1
+            if end < f && is_mark(p.list[end], '(') { end = std.num.min(closing(p, end), f) }
+            let text = p.src[p.list[k].from..p.list[end].from].clone()
+            if dotted || mentions(text, name) { fail Refused { why: "an attribute of this function may use the name `$name`" } }
+            k = end
+            continue
+        }
+        k += 1
+    }
+}
+
+/// The token after the bracket that opens at `i`.
+fn closing(p: Page, i: u64) -> u64 {
+    let depth: u64 = 0
+    let k = i
+    while k < p.list.len() {
+        if is_mark(p.list[k], '(') { depth += 1 }
+        if is_mark(p.list[k], ')') { depth -= 1 }
+        k += 1
+        if depth == 0 { break }
+    }
+    k
+}
+
+/// Whether `text` holds `name` as a whole word.
+fn mentions(text: str, name: str) -> bool {
+    let at: u64 = 0
+    loop {
+        let i = text.find_from(name, at) ?? { return false }
+        let end = i + name.len()
+        if (i == 0 || !is_ident(text.byte(i - 1))) && (end == text.len() || !is_ident(text.byte(end))) { return true }
+        at = end
+    }
+}
+
+fn check_name(old: str, name: str) -> () fails { Refused } {
+    let valid = !name.is_empty() && is_letter(name.byte(0))
+    for i in 0..name.len() { if !is_letter(name.byte(i)) && !is_digit(name.byte(i)) { valid = false } }
+    if !valid { fail Refused { why: "`$name` isn't a valid name" } }
+    for words in [KEYWORDS, RESERVED] {
+        for w in words.split(" ") { if w == name { fail Refused { why: "`$name` is a keyword" } } }
+    }
+    // `for std in ..` compiles to code that needs the real one.
+    if name == "std" { fail Refused { why: "`std` is the standard library" } }
+    if old.contains("#") { fail Refused { why: "auga can't rename `$old`" } }
+    // The case decides what a name is in a pattern.
+    let upper = name.byte(0) >= 'A' && name.byte(0) <= 'Z'
+    let was = old.byte(0) >= 'A' && old.byte(0) <= 'Z'
+    if upper != was { fail Refused { why: if was { "a type parameter starts with a capital" } else { "a local starts with a small letter" } } }
+}
+
+/// Whether two locals are declared by the same parameter list or pattern, where names can't repeat.
+fn declared_together(p: Page, a: u64, b: u64) -> bool {
+    for k in std.num.min(a, b)..std.num.max(a, b) {
+        let t = p.list[k]
+        if t.tok == .Fat || is_mark(t, ';') { return false }
+        // A brace after a type's name is part of a pattern; any other opens a block or a closure.
+        if is_mark(t, '{') && (k == 0 || !is_upper(p.list[k - 1])) { return false }
+        if one_of(p.src, t, RESERVED) && !one_of(p.src, t, "_ mut move self") { return false }
+    }
+    true
+}
+
+/// Whether every name in `src` still belongs to the same declaration as in `p`, once local `id` is called `name`.
+fn same_meaning(p: Page, src: str, id: u64, name: str) -> bool {
+    let q = Page.new(src)
+    // Where each token of `p` is now: `Line { qty }` gained two.
+    let now: Vec<u64> = []
+    let k: u64 = 0
+    for i in 0..p.list.len() {
+        let r = p.roles[i]
+        if is_local(r) && r.id == id && r.open != NOWHERE {
+            if k + 2 >= q.list.len() || q.roles[k].what != .Label { return false }
+            k += 2
+        }
+        now.push(k)
+        k += 1
+    }
+    if k != q.list.len() { return false }
+    for i in 0..p.list.len() {
+        let was = p.roles[i]
+        let got = q.roles[now[i]]
+        if was.what != got.what { return false }
+        if !is_local(was) { continue }
+        if got.id != now[was.id] { return false }
+        if was.id == id && q.text(now[i]) != name { return false }
+    }
+    true
+}

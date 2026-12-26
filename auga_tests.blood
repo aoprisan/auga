@@ -125,8 +125,10 @@ test "call help counts arguments, and skips the receiver of a method call" {
 }
 
 /// The references of the name at `|`, each in `<>`; declarations as `<*..>`. Only this file's.
-fn marked(src: str) -> str {
-    let at = src.find("|") ?? 0
+fn marked(src: str) -> str { marked_at(src, "|") }
+
+fn marked_at(src: str, cursor: str) -> str {
+    let at = src.find(cursor) ?? 0
     let text = "${src[0..at]}${src[at + 1..src.len()]}"
     let index = sample()
     read_source(text, "/p/here.blood", mut index)
@@ -175,6 +177,12 @@ test "references: names in conditions, arms, loops and closures stay where they 
     assert marked("fn f(|e: u64) { g() catch { std.Bad { .. } => e, e => h(e) } }") == "fn f(<*e>: u64) { g() catch { std.Bad { .. } => <e>, e => h(e) } }"
 }
 
+test "references: closures between bars" {
+    assert marked("fn f(|x: u64) { g(|x| x + 1, x, || x) }") == "fn f(<*x>: u64) { g(|x| x + 1, <x>, || <x>) }"
+    assert marked_at("fn f(o: S) -> S { g(|n: u64, mut ^o: S| -> S { h(o, n) }, o) }", "^") == "fn f(o: S) -> S { g(|n: u64, mut <*o>: S| -> S { h(<o>, n) }, o) }"
+    assert marked_at("fn f(^a: u64, p: |u64, u64| -> u64) -> u64 { p(a | 1, a) }", "^") == "fn f(<*a>: u64, p: |u64, u64| -> u64) -> u64 { p(<a> | 1, <a>) }"
+}
+
 test "references: names inside strings count, text and comments don't" {
     assert marked(r#"fn f(|a: u64) -> str { "a $a $$a ${a + 1}" } // a"#) == r#"fn f(<*a>: u64) -> str { "a $<a> $$a ${<a> + 1}" } // a"#
 }
@@ -211,6 +219,62 @@ test "scopes survive brackets that don't match" {
         files.insert("/p/a", src.clone())
         for at in 0..src.len() + 1 { let _ = references(sample(), files, "/p/a", at) }
     }
+}
+
+/// `src` after renaming the local at `|` to `name`, or why not.
+fn renamed(src: str, name: str) -> str {
+    let at = src.find("|") ?? 0
+    let text = "${src[0..at]}${src[at + 1..src.len()]}"
+    let index = sample()
+    read_source(text, "/p/here.blood", mut index)
+    let edits = rename(index, text, at, name) catch { Refused { why } => { return why } }
+    apply(text, edits)
+}
+
+test "rename changes one local and nothing else spelled like it" {
+    assert renamed("fn f(|x: u64) -> u64 {\n    let x = x + 1\n    x\n}", "n") == "fn f(n: u64) -> u64 {\n    let x = n + 1\n    x\n}"
+    assert renamed(r#"fn f(x: u64) -> str { "x $x ${|x + 1}" } // x"#, "n") == r#"fn f(n: u64) -> str { "x $n ${n + 1}" } // x"#
+    assert renamed("fn f(e: E) -> u64 { match e { .A(|v) | .B(v) => v, .C(v) => v } }", "n") == "fn f(e: E) -> u64 { match e { .A(n) | .B(n) => n, .C(v) => v } }"
+    assert renamed("fn f<|T>(x: T) -> T { x }", "Item") == "fn f<Item>(x: Item) -> Item { x }"
+    assert renamed("fn f(|x: u64) -> u64 { x }", "x") == "fn f(x: u64) -> u64 { x }"
+}
+
+test "rename writes a shorthand out in full" {
+    assert renamed("namespace shop.cart\nfn f(|qty: u64) -> Line { Line { qty } }", "n") == "namespace shop.cart\nfn f(n: u64) -> Line { Line { qty: n } }"
+    assert renamed("namespace shop.cart\nfn f(l: Line) -> u64 {\n    let Line { qty, .. } = l\n    |qty\n}", "n") == "namespace shop.cart\nfn f(l: Line) -> u64 {\n    let Line { qty: n, .. } = l\n    n\n}"
+}
+
+test "rename refuses names that are taken or not names" {
+    let src = "fn g() {}\nfn f(|a: u64, b: u64) -> u64 {\n    let c = a\n    g()\n    a + b + c\n}"
+    assert renamed(src, "b") == "`b` is already declared here"
+    assert renamed(src, "c") == "`c` already means something else where `a` is used"
+    assert renamed(src, "g") == "`g` already means something else where `a` is used"
+    assert renamed(src, "match") == "`match` is a keyword"
+    assert renamed(src, "std") == "`std` is the standard library"
+    assert renamed(src, "region") == "`region` is a keyword"
+    assert renamed("pub struct Page<|T> { item: T }", "Page") == "`Page` is already used here"
+    for bad in ["", "1a", "a b", "a-b", "ă"] { assert renamed(src, bad) == "`$bad` isn't a valid name" }
+    assert renamed(src, "Abc") == "a local starts with a small letter"
+    assert renamed("fn f(|a: X) { a.map { n => n } }", "n") == "fn f(n: X) { n.map { n => n } }"
+    assert renamed("fn f(p: P) {\n    let P { x: |a, q: Q { b } } = p\n}", "b") == "`b` is already declared here"
+    assert renamed("layer L: S {\n    let |kept = 1\n    fn open() -> u64 { kept }\n}", "open") == "`open` is already declared here"
+    // The other way round: an outer name that an inner one would hide.
+    assert renamed("fn f(|a: X) { a.map { n => n + a } }", "n") == "`n` already means something else where `a` is used"
+}
+
+test "rename refuses what isn't a local, or is read from outside" {
+    assert renamed("fn |f() {}", "g") == NOT_LOCAL
+    assert renamed("namespace shop.cart\nfn f(l: Line) { l.|qty }", "n") == NOT_LOCAL
+    assert renamed("service S {\n    fn run(|call: u64) -> u64\n}", "c").contains("service or trait")
+    assert renamed("@http.get(path: \"/{id}\")\nfn f(|id: u64) -> u64 { id }", "n").contains("attribute")
+    assert renamed("@tag(\"id\")\n@timeout(5)\npub fn f(|id: u64) -> u64 { id }", "n").contains("attribute")
+    assert renamed("@timeout(5)\npub fn f(|id: u64) -> u64 { id }", "n") == "@timeout(5)\npub fn f(n: u64) -> u64 { n }"
+    assert renamed("@http.get(path: \"/\")\nfn f() -> u64 {\n    let |id = 1\n    id\n}", "n") == "@http.get(path: \"/\")\nfn f() -> u64 {\n    let n = 1\n    n\n}"
+}
+
+test "rename refuses when it can't follow the code" {
+    assert renamed("fn f(|a: u64) { g(a }", "n").contains("brackets")
+    assert renamed("fn f(o: O) {\n    if o is .Some(|a) { a }\n    a\n}", "n").contains("can't tell")
 }
 
 test "columns are UTF-16 units" {
@@ -277,6 +341,10 @@ test "a whole session over stdio" {
         input.push(frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\",\"text\":\"namespace a\\npub fn twice(n: u64) -> u64 { twi }\"}}}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":1,\"character\":34}}}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":1,\"character\":8},\"context\":{\"includeDeclaration\":false}}}"))
+        let here = "\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":1,\"character\":13}"
+        input.push(frame("{\"id\":5,\"method\":\"textDocument/prepareRename\",\"params\":{$here}}"))
+        input.push(frame("{\"id\":6,\"method\":\"textDocument/rename\",\"params\":{$here,\"newName\":\"count\"}}"))
+        input.push(frame("{\"id\":7,\"method\":\"textDocument/rename\",\"params\":{$here,\"newName\":\"let\"}}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"textDocument/hover\"}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
@@ -286,6 +354,10 @@ test "a whole session over stdio" {
         assert out.contains("completionProvider") && out.contains("referencesProvider")
         assert out.contains("\"id\":4,\"result\":[{\"uri\":\"file:///p/b%20c.blood\",\"range\":{\"start\":{\"line\":2,\"character\":12},\"end\":{\"line\":2,\"character\":17}}}]")
         assert out.contains("fn twice(n: u64) -> u64")
+        let range = "{\"start\":{\"line\":1,\"character\":13},\"end\":{\"line\":1,\"character\":14}}"
+        assert out.contains("\"id\":5,\"result\":$range")
+        assert out.contains("\"id\":6,\"result\":{\"changes\":{\"file:///p/a.blood\":[{\"range\":$range,\"newText\":\"count\"}]}}")
+        assert out.contains("\"id\":7,\"error\":{\"code\":-32803,\"message\":\"`let` is a keyword\"}")
         assert out.contains("\"id\":\"x\"") && out.contains("-32601")
     }
 }

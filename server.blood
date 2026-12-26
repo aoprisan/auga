@@ -15,6 +15,7 @@ pub fn State.new() -> State { State { index: [], files: Map.new(), docs: Map.new
 
 const INVALID_REQUEST: i64 = -32600
 const NOT_FOUND: i64 = -32601
+const REQUEST_FAILED: i64 = -32803
 
 fn text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
 
@@ -62,7 +63,7 @@ fn refuse(id: std.json.Value, code: i64, message: str) -> str {
 
 fn abilities() -> std.json.Value {
     std.json.Value.parse("""
-{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"completionProvider":{"triggerCharacters":["."]},"referencesProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]}},"serverInfo":{"name":"auga","version":"0.1.0"}}
+{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"completionProvider":{"triggerCharacters":["."]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"signatureHelpProvider":{"triggerCharacters":["(",","]}},"serverInfo":{"name":"auga","version":"0.1.0"}}
 """) catch { std.json.Bad { .. } => .Null }
 }
 
@@ -170,15 +171,48 @@ fn find_references(state: State, params: std.json.Value) -> std.json.Value {
         }
         let from = spot_at(text, here, found.from)
         here = spot_at(text, from, found.to)
-        let range = std.json.object()
-        range.push("start", spot(from))
-        range.push("end", spot(here))
         let o = std.json.object()
         o.push("uri", std.json.Value.Str { value: uri.clone() })
-        o.push("range", std.json.ObjectBuilder.finish(move range))
+        o.push("range", range_of(from, here))
         items.push(std.json.ObjectBuilder.finish(move o))
     }
     list(move items)
+}
+
+fn range_of(from: Spot, to: Spot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("start", spot(from))
+    o.push("end", spot(to))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+fn prepare_rename(state: State, params: std.json.Value) -> std.json.Value fails { Refused } {
+    let src = state.docs.get_cloned(str_at(params, "textDocument.uri")) ?? { return .Null }
+    let cursor = offset(src, u64_at(params, "position.line"), u64_at(params, "position.character"))
+    let found = can_rename(state.index, src, cursor)? ?? { return .Null }
+    let from = spot_at(src, Spot { at: 0, line: 0, column: 0 }, found.0)
+    range_of(from, spot_at(src, from, found.1))
+}
+
+fn rename_edits(state: State, params: std.json.Value) -> std.json.Value fails { Refused } {
+    let uri = str_at(params, "textDocument.uri")
+    let src = state.docs.get_cloned(uri) ?? { return .Null }
+    let cursor = offset(src, u64_at(params, "position.line"), u64_at(params, "position.character"))
+    let items: Vec<std.json.Value> = []
+    let here = Spot { at: 0, line: 0, column: 0 }
+    for e in rename(state.index, src, cursor, str_at(params, "newName"))? {
+        let from = spot_at(src, here, e.from)
+        here = spot_at(src, from, e.to)
+        let o = std.json.object()
+        o.push("range", range_of(from, here))
+        o.push("newText", text(e.text))
+        items.push(std.json.ObjectBuilder.finish(move o))
+    }
+    let files = std.json.object()
+    files.push(uri, list(move items))
+    let o = std.json.object()
+    o.push("changes", std.json.ObjectBuilder.finish(move files))
+    std.json.ObjectBuilder.finish(move o)
 }
 
 /// Replaces what the index knows about one file with what the editor shows.
@@ -225,6 +259,12 @@ pub fn handle(mut state: State, body: str, load: (str) -> Project) -> Option<str
     if method == "textDocument/completion" { return .Some(reply(id, completion(state, params))) }
     if method == "textDocument/signatureHelp" { return .Some(reply(id, signature_help(state, params))) }
     if method == "textDocument/references" { return .Some(reply(id, find_references(state, params))) }
+    if method == "textDocument/prepareRename" {
+        return .Some(reply(id, prepare_rename(state, params) catch { Refused { why } => { return .Some(refuse(id, REQUEST_FAILED, why)) } }))
+    }
+    if method == "textDocument/rename" {
+        return .Some(reply(id, rename_edits(state, params) catch { Refused { why } => { return .Some(refuse(id, REQUEST_FAILED, why)) } }))
+    }
     if method == "shutdown" {
         state.stopping = true
         return .Some(reply(id, .Null))

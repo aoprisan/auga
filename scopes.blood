@@ -45,8 +45,8 @@ enum Ahead { Nothing, Block, Match, Row, Signature, Struct, Enum, Service, Layer
 @derive(Copy)
 struct Frame {
     shape: Shape,
+    /// The bracket's own token or, for the body of an item, the last token of the item's name.
     start: u64,
-    owner: u64,
     /// How many locals were live when the bracket opened, and when its current statement began.
     base: u64,
     live: u64,
@@ -56,6 +56,8 @@ struct Frame {
     head: Ahead,
     head_base: u64,
     head_owner: u64,
+    /// How many locals were live before the `|x|` closure being read, or `NOWHERE`.
+    bar: u64,
 }
 
 /// A name that is declared but not visible yet; `body` ones wait for the block of a `for` or `loop`.
@@ -70,13 +72,15 @@ struct Reader {
     frames: Vec<Frame>,
     live: Vec<u64>,
     later: Vec<Later>,
-    /// The `>` of the type arguments being read, whose commas separate nothing else.
+    /// The end of the type arguments or closure parameters being read, whose commas separate nothing else.
     angle: u64,
+    /// Where the last parameter list ends: a `|` before this is in a type, as in `f: |u64| -> bool`.
+    types: u64,
 }
 
-/// Words that never name anything. The others that Blood uses can also be names, so they are
-/// recognised by what follows them.
-const RESERVED: str = "_ break const continue defer else enum errdefer false fn for if is let loop match move mut namespace priv provide return self struct test true try while requires ensures"
+/// Words that Blood 0.0.23 refuses as names, found by trying each one. The other keywords can also be
+/// names, so they are recognised by what follows them.
+const RESERVED: str = "_ break const continue defer else ensures enum errdefer false fn for if is let loop match move mut namespace priv provide recur region requires return self struct test true try while"
 
 fn token_at(r: Reader, i: u64) -> Token {
     if i < r.list.len() { r.list[i] } else { Token { tok: .Mark, byte: 0, from: 0, to: 0, fresh: true } }
@@ -161,7 +165,7 @@ fn end_statement(mut r: Reader, f: u64) {
     }
     r.later = move kept
     let mode = if frame.shape == .Match { Mode.Arm } else { Mode.Plain }
-    r.frames[f] = Frame { live: r.live.len(), before: r.live.len(), mode, head: .Nothing, ..frame }
+    r.frames[f] = Frame { live: r.live.len(), before: r.live.len(), mode, head: .Nothing, bar: NOWHERE, ..frame }
 }
 
 fn set_mode(mut r: Reader, f: u64, mode: Mode) {
@@ -212,6 +216,7 @@ fn read_generics(mut r: Reader, i: u64) -> u64 {
 /// Declares the parameters in the brackets that open at `i`. Those of a `loop` wait for its block.
 fn read_params(mut r: Reader, i: u64, f: u64, wait: bool) {
     let end = after_bracket(r, i)
+    if !wait { r.types = end }
     let j = i + 1
     while j < end {
         let t = r.list[j]
@@ -268,6 +273,45 @@ fn read_closure(mut r: Reader, i: u64, arrow: u64) {
         if !typed && is_name(r, j) && !is_upper(t) && !is_mark(token_before(r, j, 1), '.') { declare(mut r, j) }
         j += 1
     }
+}
+
+/// Reads a closure such as `|x, mut y: T| -> U { .. }` or `|x| x + 1`, from its first bar.
+fn read_bars(mut r: Reader, i: u64, f: u64) {
+    if r.frames[f].bar == NOWHERE { r.frames[f] = Frame { bar: r.live.len(), ..r.frames[f] } }
+    let base = r.live.len()
+    let j = i
+    if r.list[i].tok == .Mark {
+        let typed = false
+        let angles: u64 = 0
+        j += 1
+        while j < r.list.len() && !is_mark(r.list[j], '|') {
+            let t = r.list[j]
+            if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { j = after_bracket(r, j); continue }
+            if is_mark(t, ':') { typed = true }
+            if is_mark(t, '<') { angles += 1 }
+            if is_mark(t, '>') && angles > 0 { angles -= 1 }
+            if is_mark(t, ',') && angles == 0 { typed = false }
+            if !typed && is_name(r, j) && !one_of(r.src, t, "view") { declare(mut r, j) }
+            j += 1
+        }
+        r.angle = std.num.max(r.angle, j)
+    }
+    // With a type before it, the body's brace would look like a struct's.
+    if token_at(r, j + 1).tok == .Arrow { r.frames[f] = Frame { head: .Block, head_base: base, head_owner: NOWHERE, ..r.frames[f] } }
+}
+
+/// Ends the `|x|` closures directly inside bracket `f`.
+fn end_bars(mut r: Reader, f: u64) {
+    let frame = r.frames[f]
+    if frame.bar == NOWHERE { return }
+    r.live.truncate(frame.bar)
+    r.frames[f] = Frame { bar: NOWHERE, ..frame }
+}
+
+/// Whether the bar at `i` begins a closure, and isn't an operator, a pattern's `|` or part of a type.
+fn starts_bars(r: Reader, i: u64, frame: Frame) -> bool {
+    let shape = frame.shape == .Block || frame.shape == .Match || frame.shape == .Group || frame.shape == .List || frame.shape == .Literal
+    shape && frame.mode == .Plain && i >= r.types && !ends_value(r.src, token_before(r, i, 1))
 }
 
 fn declare(mut r: Reader, i: u64) {
@@ -339,7 +383,7 @@ fn is_pattern_brace(r: Reader, i: u64, head: Ahead) -> bool {
 fn push_frame(mut r: Reader, i: u64, shape: Shape, base: u64, owner: u64) {
     let live = r.live.len()
     let mode = if shape == .Match { Mode.Arm } else { Mode.Plain }
-    r.frames.push(Frame { shape, start: i, owner, base, live, mode, before: live, head: .Nothing, head_base: live, head_owner: NOWHERE })
+    r.frames.push(Frame { shape, start: if owner == NOWHERE { i } else { owner }, base, live, mode, before: live, head: .Nothing, head_base: live, head_owner: NOWHERE, bar: NOWHERE })
 }
 
 fn open_brace(mut r: Reader, i: u64, f: u64) {
@@ -385,6 +429,7 @@ fn open_brace(mut r: Reader, i: u64, f: u64) {
 
 fn close_bracket(mut r: Reader) {
     if r.frames.len() <= 1 { return }
+    end_bars(mut r, r.frames.len() - 1)
     let frame = r.frames.pop() ?? { return }
     let f = r.frames.len()
     let kept: Vec<Later> = []
@@ -467,7 +512,7 @@ fn read_keyword(mut r: Reader, i: u64, f: u64) -> bool {
     if is_word(r, i, "fn") {
         if !names { return true }
         set_head(mut r, f, .Signature, NOWHERE)
-        if frame.shape == .Operations { mark(mut r, i + 1, .Operation, NOWHERE, frame.owner) }
+        if frame.shape == .Operations { mark(mut r, i + 1, .Operation, NOWHERE, frame.start) }
         if frame.shape == .Layer { mark(mut r, i + 1, .Hidden, NOWHERE, NOWHERE) }
         let end = name_end(r, i + 1)
         keep_name(mut r, i + 1, end)
@@ -530,8 +575,8 @@ fn read_name(mut r: Reader, i: u64, f: u64) {
         bind(mut r, i, f, if braces && !is_mark(last, ':') { frame.start } else { NOWHERE })
         return
     }
-    if frame.shape == .Fields && is_mark(next, ':') && !is_mark(last, ':') { mark(mut r, i, .Field, NOWHERE, frame.owner); return }
-    if frame.shape == .Variants && (first || token_at(r, i).fresh) { mark(mut r, i, .Variant, NOWHERE, frame.owner); return }
+    if frame.shape == .Fields && is_mark(next, ':') && !is_mark(last, ':') { mark(mut r, i, .Field, NOWHERE, frame.start); return }
+    if frame.shape == .Variants && (first || token_at(r, i).fresh) { mark(mut r, i, .Variant, NOWHERE, frame.start); return }
     if frame.shape == .Payload && is_mark(next, ':') { mark(mut r, i, .Hidden, NOWHERE, NOWHERE); return }
     if frame.shape == .Literal && is_mark(next, ':') { mark(mut r, i, .Label, NOWHERE, frame.start); return }
     if frame.shape == .Group && is_mark(next, ':') && (first || is_mark(last, '(')) { mark(mut r, i, .Hidden, NOWHERE, NOWHERE); return }
@@ -544,7 +589,7 @@ fn read_name(mut r: Reader, i: u64, f: u64) {
 
 /// The role of every token in `list`, which must come from `src`. Brackets and such are `Other`.
 pub fn roles_of(src: str, list: Vec<Token>) -> Vec<Role> {
-    let r = Reader { src: src.clone(), list: list.clone(), roles: [], set: [], frames: [], live: [], later: [], angle: 0 }
+    let r = Reader { src: src.clone(), list: list.clone(), roles: [], set: [], frames: [], live: [], later: [], angle: 0, types: 0 }
     for _t in list {
         r.roles.push(Role { what: .Other, id: NOWHERE, open: NOWHERE })
         r.set.push(false)
@@ -566,9 +611,12 @@ pub fn roles_of(src: str, list: Vec<Token>) -> Vec<Role> {
         }
         if t.tok == .Op {
             if frame.mode == .Is { set_mode(mut r, f, .Plain) }
+            if t.byte == '|' && starts_bars(r, i, frame) { read_bars(mut r, i, f) }
             continue
         }
         if t.tok != .Mark { continue }
+        if t.byte == ',' && i >= r.angle { end_bars(mut r, f) }
+        if t.byte == '|' && starts_bars(r, i, frame) { read_bars(mut r, i, f); continue }
         if t.byte == '(' || t.byte == '[' {
             let inside = frame.shape == .Pattern || frame.mode != .Plain
             if inside || t.byte == '(' {

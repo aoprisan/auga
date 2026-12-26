@@ -1,4 +1,4 @@
-/// `auga`: completion, call help and find references for Blood, beside `blood lsp`. Speaks LSP on stdin and stdout.
+/// `auga`: completion, call help, find references and rename for Blood, beside `blood lsp`. Speaks LSP on stdin and stdout.
 namespace auga
 
 const MAX_BODY: u64 = 64_000_000
