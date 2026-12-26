@@ -4,6 +4,7 @@ default: check
 check:
     blood check --all-errors
     blood test
+    blood lint
     cd editors/zed && cargo check
 
 build:
