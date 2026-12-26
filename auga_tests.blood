@@ -139,7 +139,7 @@ test "paths come out of file URIs" {
 }
 
 test "project load reads the pinned toolchain, own source and named packages only" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.set("HOME", "/h")
         std.sys.Fs.make_dir_all("/h/.blood/toolchains/v1.2.3/share/skill")?
         std.sys.Fs.make_dir_all("/p/.blood")?
@@ -154,7 +154,25 @@ test "project load reads the pinned toolchain, own source and named packages onl
         assert lookup(all, "pdf.open").is_none()
         assert lookup(all, "shop.cart.Line").is_some()
         assert lookup(all, "hidden.no").is_none()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
+}
+
+test "an unreadable file is reported and the rest is still indexed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/bad.blood", [255u8, 254u8])?
+        std.sys.write_text("/p/cart.blood", SHOP)?
+        assert lookup(load("/p"), "shop.cart.Line").is_some()
+        assert std.sys.Stdio.Capture.stderr_text()? == "auga: skipped /p/bad.blood: not UTF-8\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "a length that isn't a usable number is refused" {
+    assert content_length("Content-Length: 12") == .Some(12)
+    assert content_length("Content-Length: 12x") is .None
+    assert content_length("Content-Length: 99999999999999999999999") is .None
 }
 
 fn frame(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }

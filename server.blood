@@ -33,7 +33,7 @@ fn u64_at(v: std.json.Value, path: str) -> u64 { at(v, path).as_u64() ?? 0 }
 pub fn path_of(uri: str) -> str {
     let raw = uri.strip_prefix("file://") ?? { return "" }
     let out = ""
-    std.enc.push_percent_decode(mut out, raw) catch { _ => { return "" } }
+    std.enc.push_percent_decode(mut out, raw) catch { std.Malformed { .. } => { return "" } }
     out
 }
 
@@ -59,7 +59,7 @@ fn refuse(id: std.json.Value, code: i64, message: str) -> str {
 fn abilities() -> std.json.Value {
     std.json.Value.parse("""
 {"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"completionProvider":{"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","]}},"serverInfo":{"name":"auga","version":"0.1.0"}}
-""") catch { _ => .Null }
+""") catch { std.json.Bad { .. } => .Null }
 }
 
 fn lsp_kind(s: Sort) -> u64 {
@@ -142,7 +142,7 @@ fn refresh(mut state: State, uri: str, src: str) {
 
 /// Handles one message. `load` reads the project when the editor says where it is.
 pub fn handle(mut state: State, body: str, load: (str) -> Vec<Symbol>) -> Option<str> {
-    let message = std.json.Value.parse(body) catch { _ => { return .Some(refuse(.Null, -32700, "not JSON")) } }
+    let message = std.json.Value.parse(body) catch { std.json.Bad { .. } => { return .Some(refuse(.Null, -32700, "not JSON")) } }
     let id = at(message, "id")
     let method = str_at(message, "method")
     let params = at(message, "params")

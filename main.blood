@@ -8,7 +8,10 @@ pub fn content_length(headers: str) -> Option<u64> {
     for line in headers.split("\r\n") {
         let colon = line.find(":") ?? { continue }
         if !std.bytes.eq_ignore_ascii_case(std.bytes.of_str(line), 0, colon, "content-length") { continue }
-        let n = std.num.parse_u64(line[colon + 1..line.len()].trim()) catch { _ => { return .None } }
+        let n = std.num.parse_u64(line[colon + 1..line.len()].trim()) catch {
+            std.Malformed { .. } => { return .None }
+            std.Overflow => { return .None }
+        }
         return if n <= MAX_BODY { .Some(n) } else { .None }
     }
     .None
@@ -43,7 +46,7 @@ pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { st
         let body = buf.to_str_range(from, from + size)?
         buf.consume(from + size)
         if body.contains("\"exit\"") {
-            let message = std.json.Value.parse(body) catch { _ => .Null }
+            let message = std.json.Value.parse(body) catch { std.json.Bad { .. } => .Null }
             if str_at(message, "method") == "exit" { return if state.stopping { 0 } else { 1 } }
         }
         let answer = handle(mut state, body) { root => load(root) } ?? { continue }

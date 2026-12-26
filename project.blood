@@ -4,16 +4,28 @@ namespace auga
 const MAX_FILES: u64 = 4000
 const MAX_DEPTH: u64 = 12
 
-fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_text(path) catch { _ => "" }
+/// Says on stderr, which editors show in the server's log, why something isn't indexed.
+fn skipped(path: str, why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("auga: skipped $path: $why")
 }
 
-fn exists(path: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.exists(path) catch { _ => false }
+/// A missing file is normal and stays quiet; one that can't be read is reported.
+fn read_or_empty(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if !exists(path) { return "" }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => { skipped(path, kind.message()); "" }
+        std.Malformed { .. } => { skipped(path, "not UTF-8"); "" }
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, .. } => { skipped(path, kind.message()); false }
+    }
 }
 
 /// The compiler version this project pins, or "".
-pub fn pinned(root: str) -> str needs { std.sys.Fs } {
+pub fn pinned(root: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
     for name in ["workspace.blood", "package.blood"] {
         let text = read_or_empty(std.path.join(root, name))
         let key = text.find("toolchain:") ?? { continue }
@@ -25,7 +37,7 @@ pub fn pinned(root: str) -> str needs { std.sys.Fs } {
 }
 
 /// The folder with `std.sig` for this project's compiler, or "" when it isn't installed.
-pub fn docs_dir(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn docs_dir(root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let home = std.sys.Env.var("BLOOD_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".blood")
     let pin = pinned(root)
     if !pin.is_empty() {
@@ -36,9 +48,11 @@ pub fn docs_dir(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if exists(std.path.join(dir, "std.sig")) { dir } else { "" }
 }
 
-fn collect(dir: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } {
+fn collect(dir: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
     if depth > MAX_DEPTH { return }
-    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => { return } }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => { skipped(dir, kind.message()); return }
+    }
     for e in entries {
         if files.len() >= MAX_FILES { return }
         if e.name.starts_with(".") || e.name == "node_modules" { continue }
@@ -68,7 +82,7 @@ fn read_packages(sigs: str, manifests: str, mut into: Vec<Symbol>) {
     }
 }
 
-pub fn load(root: str) -> Vec<Symbol> needs { std.sys.Fs, std.sys.Env } {
+pub fn load(root: str) -> Vec<Symbol> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let index: Vec<Symbol> = []
     let files: Vec<str> = []
     if !root.is_empty() { collect(root, 0, mut files) }
