@@ -22,10 +22,10 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 
 ## Limits
 
-- Types follow what is written: annotations, calls, fields, indexing, `?` and `??`, `for` loops, the patterns in `let`, `match` and `is`, and closures given to a call. Where that isn't enough, nothing is offered. What a `.Err` holds after `try` gets nothing, nor does a type known only through a trait, such as `T` in `I: std.Iter<T>`.
-- Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above. `.Some`-style variants without their enum's name are left out too.
+- Types follow what is written: annotations, calls, fields, indexing, `?` and `??`, `for` loops, the patterns in `let`, `match` and `is`, closures given to a call, and what `impl` lines say of a trait, such as `T` in `I: std.Iter<T>`. Where that isn't enough, nothing is offered. Among what gets nothing: `fork`, `scope`, the names in a `catch`, and a `.Err` after `try` when the call has more than one kind of error.
+- Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above. `.Some`-style variants without their enum's name are found in patterns only.
 - Rename works on locals and parameters only. It refuses with a reason when the new name is taken, when something outside the function may read a parameter's name (an attribute, or a derive on a service), or when the code can't be followed.
-- Unopened files are read once, at startup. Restart the server after changing branches.
+- Files that change outside the editor are read again when the editor says so, as Zed does. One that can't watch files needs a restart of the server after changing branches.
 - Blood is pre-alpha. A new release can change the `.sig` format or the syntax `symbols.blood` reads.
 
 ## Layout
@@ -38,7 +38,7 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 | `scopes.blood` | Which declaration each local belongs to; no I/O |
 | `references.blood` | Find references; no I/O |
 | `rename.blood` | Rename of locals, and when to refuse; no I/O |
-| `types.blood` | Types as text, read from declarations: fields, variants, signatures, generics |
+| `types.blood` | Types as text, read from declarations: fields, variants, signatures, generics, traits |
 | `infer.blood` | The type of an expression or local |
 | `project.blood` | Finds the toolchain and the project's files |
 | `server.blood` | LSP messages; no I/O |

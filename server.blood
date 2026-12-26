@@ -9,9 +9,12 @@ pub struct State {
     pub files: Map<str, str>,
     pub docs: Map<str, str>,
     pub stopping: bool,
+    /// The project's folder, and whether the editor lets us ask it to watch the files there.
+    pub root: str,
+    pub watches: bool,
 }
 
-pub fn State.new() -> State { State { index: Index.new([]), files: Map.new(), docs: Map.new(), stopping: false } }
+pub fn State.new() -> State { State { index: Index.new([]), files: Map.new(), docs: Map.new(), stopping: false, root: "", watches: false } }
 
 const INVALID_REQUEST: i64 = -32600
 const NOT_FOUND: i64 = -32601
@@ -65,6 +68,11 @@ fn abilities() -> std.json.Value {
     std.json.Value.parse("""
 {"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"completionProvider":{"triggerCharacters":["."]},"referencesProvider":true,"renameProvider":{"prepareProvider":true},"signatureHelpProvider":{"triggerCharacters":["(",","]}},"serverInfo":{"name":"auga","version":"0.1.0"}}
 """) catch { std.json.Bad { .. } => .Null }
+}
+
+/// Asks the editor to tell when a source file changes on disk.
+fn watch_request() -> str {
+    r#"{"jsonrpc":"2.0","id":"watch","method":"client/registerCapability","params":{"registrations":[{"id":"watch","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[{"globPattern":"**/*.blood"}]}}]}}"#
 }
 
 fn lsp_kind(s: Sort) -> u64 {
@@ -225,6 +233,34 @@ fn refresh(mut state: State, uri: str, src: str) {
     state.docs.insert(uri.clone(), src.clone())
 }
 
+/// Takes over what was read from disk, except where the editor has a file open: what it shows counts.
+fn adopt(mut state: State, move project: Project) {
+    state.files = move project.files
+    let open: Set<str> = Set.new()
+    for uri in state.docs.keys_view() { let _ = open.insert(path_of(uri)) }
+    let list = [s.clone() for s in project.index.list if !open.contains(s.origin)]
+    for (uri, src) in state.docs.entries() {
+        let path = path_of(uri)
+        read_source(src, path, mut list)
+        if !path.is_empty() { state.files.insert(path, src.clone()) }
+    }
+    state.index = Index.new(move list)
+}
+
+/// Whether what changed on disk tells us anything new. An open file doesn't, unless it is a manifest,
+/// which decides what packages there are.
+fn matters(state: State, changes: std.json.Value) -> bool {
+    for i in 0..changes.len() {
+        let change = changes.at(i) ?? { continue }
+        let path = path_of(str_at(change, "uri"))
+        if is_manifest(path) { return true }
+        let shown = false
+        for uri in state.docs.keys_view() { if path_of(uri) == path { shown = true } }
+        if !shown { return true }
+    }
+    false
+}
+
 /// Handles one message. `load` reads the project when the editor says where it is.
 pub fn handle(mut state: State, body: str, load: (str) -> Project) -> Option<str> {
     let message = std.json.Value.parse(body) catch { std.json.Bad { .. } => { return .Some(refuse(.Null, -32700, "not JSON")) } }
@@ -232,11 +268,15 @@ pub fn handle(mut state: State, body: str, load: (str) -> Project) -> Option<str
     let method = str_at(message, "method")
     let params = at(message, "params")
     if method == "initialize" {
-        let root = path_of(str_at(params, "rootUri"))
-        let project = load(root)
-        state.index = move project.index
-        state.files = move project.files
+        state.root = path_of(str_at(params, "rootUri"))
+        state.watches = at(params, "capabilities.workspace.didChangeWatchedFiles.dynamicRegistration").as_bool() ?? false
+        adopt(mut state, load(state.root))
         return .Some(reply(id, abilities()))
+    }
+    if method == "initialized" { return if state.watches { .Some(watch_request()) } else { .None } }
+    if method == "workspace/didChangeWatchedFiles" {
+        if matters(state, at(params, "changes")) { adopt(mut state, load(state.root)) }
+        return .None
     }
     if method == "textDocument/didOpen" {
         refresh(mut state, str_at(params, "textDocument.uri"), str_at(params, "textDocument.text"))
@@ -253,9 +293,12 @@ pub fn handle(mut state: State, body: str, load: (str) -> Project) -> Option<str
     }
     if method == "textDocument/didClose" {
         let _ = state.docs.remove(str_at(params, "textDocument.uri"))
+        // Changes that weren't saved are gone, and while it was open we ignored what happened on disk.
+        adopt(mut state, load(state.root))
         return .None
     }
-    if id.is_null() { return .None }
+    // Without a method it is a reply, such as the one to `watch_request`.
+    if id.is_null() || method.is_empty() { return .None }
     if state.stopping { return .Some(refuse(id, INVALID_REQUEST, "shutting down")) }
     if method == "textDocument/completion" { return .Some(reply(id, completion(state, params))) }
     if method == "textDocument/signatureHelp" { return .Some(reply(id, signature_help(state, params))) }
@@ -270,7 +313,5 @@ pub fn handle(mut state: State, body: str, load: (str) -> Project) -> Option<str
         state.stopping = true
         return .Some(reply(id, .Null))
     }
-    // A reply to something we never asked has an id but no method.
-    if method.is_empty() { return .None }
     .Some(refuse(id, NOT_FOUND, "method not found: $method"))
 }

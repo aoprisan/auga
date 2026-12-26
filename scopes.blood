@@ -27,7 +27,7 @@ pub enum What {
     Hidden,
 }
 
-/// `from` is where the pattern that declares a local starts. For a closure's parameter, `closure` is set
+/// `from` is where the pattern that a local, or a variant such as `.Paid`, stands in starts. For a closure's parameter, `closure` is set
 /// and `from` is the brace or bar that opens the closure.
 ///
 /// `open` is also set on `qty` in `Line { qty }`, which names a field and a local at once.
@@ -575,10 +575,15 @@ fn read_keyword(mut r: Reader, i: u64, f: u64) -> bool {
     names && !one_of(r.src, next, "is else catch in for if needs fails from where default requires ensures")
 }
 
-fn bind(mut r: Reader, i: u64, f: u64, open: u64) {
-    // The pattern may be nested in brackets; the outermost one knows what kind it is.
+/// The bracket whose statement holds the pattern being read in bracket `f`: patterns nest.
+fn pattern_owner(r: Reader, f: u64) -> u64 {
     let top = f
     while top > 0 && r.frames[top].shape == .Pattern { top -= 1 }
+    top
+}
+
+fn bind(mut r: Reader, i: u64, f: u64, open: u64) {
+    let top = pattern_owner(r, f)
     let owner = r.frames[top]
     if owner.mode == .Let || owner.mode == .For {
         mark(mut r, i, .Local, i, open)
@@ -600,7 +605,11 @@ fn read_name(mut r: Reader, i: u64, f: u64) {
     let frame = r.frames[f]
     let last = token_before(r, i, 1)
     let next = token_at(r, i + 1)
-    if is_mark(last, '.') { mark(mut r, i, .Free, NOWHERE, NOWHERE); return }
+    if is_mark(last, '.') {
+        mark(mut r, i, .Free, NOWHERE, NOWHERE)
+        if frame.shape == .Pattern || frame.mode != .Plain { r.roles[i].from = r.began[pattern_owner(r, f)] }
+        return
+    }
     if read_keyword(mut r, i, f) {
         if !r.set[i] { mark(mut r, i, .Other, NOWHERE, NOWHERE) }
         return

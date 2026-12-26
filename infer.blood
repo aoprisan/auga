@@ -4,15 +4,15 @@
 /// so a value whose type isn't evident has the type "".
 namespace auga
 
-/// The type of an expression, the token after it, and whether it can still fail.
-struct Value { ty: str, next: u64, fails: Failing }
+/// The type of an expression, the token after it, whether it can still fail, and with what: "" if unsure.
+struct Value { ty: str, next: u64, fails: Failing, error: str }
 
 /// Types found so far, by the token that declares the local, and how deep the search is.
 struct Known { types: Map<u64, str>, depth: u64 }
 
 fn Known.new() -> Known { Known { types: Map.new(), depth: 0 } }
 
-fn plain_value(ty: str, next: u64) -> Value { Value { ty: ty.clone(), next, fails: .No } }
+fn plain_value(ty: str, next: u64) -> Value { Value { ty: ty.clone(), next, fails: .No, error: "" } }
 
 /// What `?` or `??` leaves: a call's failure goes first, then an `Option` or a `Result`.
 fn unwrapped(v: Value) -> str {
@@ -25,7 +25,7 @@ fn unwrapped(v: Value) -> str {
     }
 }
 
-/// What a `for` loop over `ty` gives.
+/// What indexing a `ty` gives.
 fn element_of(ty: str) -> str {
     let head = head_of(ty)
     if head == "std.Range" { return "u64" }
@@ -43,9 +43,87 @@ fn Page.follows(p: Page, i: u64, byte: u8) -> bool { is_mark(p.token(i), byte) &
 
 /// The type written at token `i`.
 fn Page.written_type(p: Page, index: Index, i: u64) -> str {
-    let r = TypeReader { src: p.src.clone(), list: p.list.clone(), space: p.space.clone(), names: [], at: i }
+    let r = p.reader(index, i)
     let ty = r.read(index, 0)
     if ty == "_" { "" } else { ty }
+}
+
+/// Reads the types written from token `i` on, knowing the type parameters and `Self` there.
+fn Page.reader(p: Page, index: Index, i: u64) -> TypeReader {
+    let r = TypeReader { src: p.src.clone(), list: p.list.clone(), space: p.space.clone(), names: [], own: [], me: "_", at: i }
+    let s = p.scope_at(i)
+    r.own = [word_of(p.src, p.list, g) for g in s.generics]
+    if s.within == NOWHERE { return r }
+    if !s.is_impl { r.me = "Self"; return r }
+    // The type after the `for` of the `impl`.
+    let j = generics_end(p.list, s.within)
+    while j < p.list.len() && !is_mark(p.list[j], '{') && !p.word(j, "for") { j += 1 }
+    r.at = j + 1
+    r.me = r.read(index, 0)
+    r.at = i
+    r
+}
+
+/// The type parameters at a place, by the tokens that declare them, and the `impl` or trait around it:
+/// `within` is the token after that word.
+struct Scope { generics: Vec<u64>, within: u64, is_impl: bool }
+
+fn Page.scope_at(p: Page, i: u64) -> Scope {
+    let out = Scope { generics: [], within: NOWHERE, is_impl: false }
+    if p.list.is_empty() { return out }
+    let j = std.num.min(i, p.list.len() - 1)
+    // Back to the item: the first word on a line without an indent.
+    while j > 0 && !(p.list[j].tok == .Name && p.list[j].fresh && (p.list[j].from == 0 || p.src.byte(p.list[j].from - 1) == '\n') && !p.any_word(j, "needs fails requires ensures where from")) { j -= 1 }
+    while j < i && p.any_word(j, "pub priv linear shareable extern default") { j += 1 }
+    if p.word(j, "impl") {
+        out.within = j + 1
+        out.is_impl = true
+        out.generics = generics_at(p.list, j + 1)
+    } else {
+        if p.word(j, "trait") { out.within = j + 1 }
+        out.generics = generics_at(p.list, p.name_after(j))
+        if out.within == NOWHERE { return out }
+    }
+    // The function inside it that holds the place.
+    let k = j + 1
+    while k < i && !is_mark(p.token(k), '{') { k += 1 }
+    k += 1
+    let last = NOWHERE
+    while k < i {
+        if p.word(k, "fn") && p.token(k + 1).tok == .Name { last = k }
+        k = if is_mark(p.token(k), '(') || is_mark(p.token(k), '{') || is_mark(p.token(k), '[') { bracket_end(p.list, k) } else { k + 1 }
+    }
+    if last != NOWHERE { out.generics.append_move(generics_at(p.list, last + 2)) }
+    out
+}
+
+/// The token after the dotted name that follows the keyword at token `i`.
+fn Page.name_after(p: Page, i: u64) -> u64 {
+    let j = i + 2
+    while p.is_dot_at(j) { j += 2 }
+    j
+}
+
+/// The traits that the type parameters at token `i` have.
+fn Page.own_bounds(p: Page, index: Index, i: u64) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    let s = p.scope_at(i)
+    if s.generics.is_empty() && (s.within == NOWHERE || s.is_impl) { return out }
+    let r = p.reader(index, i)
+    for g in s.generics { r.read_bounds(index, g, word_of(p.src, p.list, g), mut out) }
+    if s.within != NOWHERE && !s.is_impl {
+        let name = join_path(p.space, p.text(s.within))
+        out.push(Bound { name: "Self", has: with_args(name, [word_of(p.src, p.list, g) for g in generics_at(p.list, s.within + 1)]) })
+    }
+    out
+}
+
+/// What a `for` loop at token `i` over `ty` gives.
+fn Page.looped(p: Page, index: Index, ty: str, i: u64) -> str {
+    let known = element_of(ty)
+    if !known.is_empty() || !has_type(ty) { return known }
+    let of = arg_of(trait_of(index, p.own_bounds(index, i), ty, "std.Iter", 0), 0)
+    if of == "_" { "" } else { of }
 }
 
 /// The type of the whole expression at token `i`. In a `header` a brace opens the block that follows.
@@ -112,7 +190,10 @@ fn Page.operand_at(p: Page, index: Index, mut known: Known, i: u64, header: bool
         if is_mark(p.token(i + 1), '{') { return plain_value("", i) }
         let v = p.operand(index, mut known, i + 1, header)
         if v.fails != .Yes || v.ty.is_empty() { return plain_value("", v.next) }
-        return plain_value("std.Result<${v.ty}, _>", v.next)
+        // A `?` in an argument adds errors of its own.
+        let error = if v.error.is_empty() { "_" } else { v.error.clone() }
+        for j in i..v.next { if is_mark(p.list[j], '?') { error = "_" } }
+        return plain_value("std.Result<${v.ty}, $error>", v.next)
     }
     if is_mark(p.token(i), '!') {
         let v = p.operand(index, mut known, i + 1, header)
@@ -192,7 +273,7 @@ fn Page.chain(p: Page, index: Index, mut known: Known, i: u64, stop: u64, header
         }
         if p.follows(j, '(') && is_function(v.ty) {
             let gives = gives_of(v.ty)
-            v = Value { ty: if gives == "_" { "" } else { gives }, next: bracket_end(p.list, j), fails: if v.ty.starts_with("fn!") { .Yes } else { .No } }
+            v = Value { ty: if gives == "_" { "" } else { gives }, next: bracket_end(p.list, j), fails: if v.ty.starts_with("fn!") { .Yes } else { .No }, error: "" }
             continue
         }
         if p.follows(j, '[') {
@@ -233,7 +314,7 @@ fn Page.member(p: Page, index: Index, mut known: Known, ty: str, i: u64, header:
         // A copy of a borrowed slice is a slice too, but a `Vec` in some places; leave it out.
         return plain_value(if head_of(ty) == "[" { "" } else { ty }, args.next)
     }
-    let at = method_of(index, ty, name) ?? { return plain_value("", args.next) }
+    let at = method_of(index, p.own_bounds(index, i), ty, name) ?? { return plain_value("", args.next) }
     p.call(index, mut known, index.list[at], ty, args)
 }
 
@@ -265,17 +346,18 @@ fn Page.call(p: Page, index: Index, mut known: Known, s: Symbol, first: str, arg
     let sig = signature_of(index, s)
     let ty = fill(sig.gives, p.bindings(index, mut known, sig, first, args, sig.gives, NOWHERE))
     let fails: Failing = if sig.fails == .Maybe && p.never_fails(sig, first, args) { .No } else { sig.fails }
-    Value { ty: if ty == "_" { "" } else { ty }, next: args.next, fails }
+    Value { ty: if ty == "_" { "" } else { ty }, next: args.next, fails, error: if sig.error.contains("'") { "" } else { sig.error.clone() } }
 }
 
-/// Where each argument of a call starts. A block after the brackets is the last one.
+/// Where each argument of a call starts. A block after the brackets is the last one. Labels in a row,
+/// as in `f(seed: 1, trials: 2)`, build one argument.
 fn Page.arguments(p: Page, args: Args) -> Vec<u64> {
     let out: Vec<u64> = []
     if args.open != NOWHERE {
         let end = bracket_end(p.list, args.open)
         let j = args.open + 1
         while j + 1 < end {
-            out.push(j)
+            if !p.is_labelled(j) || j == args.open + 1 || !p.is_labelled(out[out.len() - 1]) { out.push(j) }
             j = p.next_part(j, end)
         }
         if end < args.next { out.push(end) }
@@ -284,6 +366,8 @@ fn Page.arguments(p: Page, args: Args) -> Vec<u64> {
     }
     out
 }
+
+fn Page.is_labelled(p: Page, i: u64) -> bool { p.token(i).tok == .Name && is_mark(p.token(i + 1), ':') }
 
 /// Whether a closure starts at token `i`.
 fn Page.is_closure(p: Page, i: u64) -> bool {
@@ -296,7 +380,7 @@ fn Page.is_closure(p: Page, i: u64) -> bool {
 fn Page.bindings(p: Page, index: Index, mut known: Known, sig: Signature, first: str, args: Args, want: str, skip: u64) -> Map<str, str> {
     let binds: Map<str, str> = Map.new()
     if args.angle != NOWHERE {
-        let r = TypeReader { src: p.src.clone(), list: p.list.clone(), space: p.space.clone(), names: [], at: args.angle }
+        let r = p.reader(index, args.angle)
         let given = r.read_list(index, '>', 0)
         for k in 0..given.len() { if k < sig.names.len() { binds.insert(sig.names[k].clone(), given[k].clone()) } }
     }
@@ -304,13 +388,20 @@ fn Page.bindings(p: Page, index: Index, mut known: Known, sig: Signature, first:
     if shift == 1 && sig.params.len() > 0 { let _ = fits(sig.params[0], first, mut binds) }
     // The arguments matter only when they decide a part of the result.
     if is_whole(fill(want, binds)) { return binds }
+    // Where a bound tells of a type parameter, the traits of the code's own ones may be needed.
+    let telling = sig.bounds.any { b => b.has.contains("'") }
+    let own = if telling { p.own_bounds(index, args.next - 1) } else { [] }
+    if telling {
+        let _ = learn(index, own, sig.bounds, mut binds, 0)
+        if is_whole(fill(want, binds)) { return binds }
+    }
     let starts = p.arguments(args)
     for closures in [false, true] {
         for n in 0..starts.len() {
             let k = n + shift
             if k >= sig.params.len() { break }
             let i = starts[n]
-            if !sig.params[k].contains("'") || p.is_closure(i) != closures { continue }
+            if !sig.params[k].contains("'") || p.is_closure(i) != closures || p.is_labelled(i) { continue }
             if !closures {
                 let _ = fits(sig.params[k], settled(p.value_of(index, mut known, i, false)), mut binds)
                 continue
@@ -320,6 +411,7 @@ fn Page.bindings(p: Page, index: Index, mut known: Known, sig: Signature, first:
             let gives = gives_of(sig.params[k])
             let _ = fits(gives, p.closure_gives(index, mut known, i), mut binds)
         }
+        if telling { let _ = learn(index, own, sig.bounds, mut binds, 0) }
     }
     binds
 }
@@ -471,7 +563,7 @@ fn Page.primary(p: Page, index: Index, mut known: Known, i: u64, stop: u64, head
         let end = bracket_end(p.list, i)
         let parts: Vec<str> = []
         let whole = p.value_of(index, mut known, i + 1, false)
-        if whole.next + 1 == end { return Value { ty: whole.ty.clone(), next: end, fails: whole.fails } }
+        if whole.next + 1 == end { return Value { ty: whole.ty.clone(), next: end, fails: whole.fails, error: whole.error.clone() } }
         let j = i + 1
         while j + 1 < end {
             let v = p.value_of(index, mut known, j, false)
@@ -624,9 +716,17 @@ fn Page.local_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
 
 fn Page.declared_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
     let start = p.roles[id].from
+    // A type parameter isn't a value.
+    if is_upper(p.token(id)) && p.scope_at(id).generics.contains(id) { return "" }
     if is_mark(p.token(id + 1), ':') { return p.written_type(index, id + 2) }
     if p.roles[id].closure { return p.parameter_type(index, mut known, start, id) }
     if start == NOWHERE || start > id || start == 0 { return "" }
+    p.part_type(index, start, p.taken_apart(index, mut known, start), id)
+}
+
+/// The type of what the pattern starting at token `start` takes apart, or "".
+fn Page.taken_apart(p: Page, index: Index, mut known: Known, start: u64) -> str {
+    if start == NOWHERE || start == 0 { return "" }
     let ty = ""
     if p.word(start - 1, "let") {
         let j = start
@@ -637,7 +737,7 @@ fn Page.declared_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
     } else if p.word(start - 1, "for") {
         let j = start
         while j < p.list.len() && !p.word(j, "in") { j += 1 }
-        ty = element_of(settled(p.value_of(index, mut known, j + 1, true)))
+        ty = p.looped(index, settled(p.value_of(index, mut known, j + 1, true)), j)
     } else if p.word(start - 1, "is") {
         if start >= 2 {
             let from = p.chain_start(start - 2) ?? { return "" }
@@ -647,7 +747,7 @@ fn Page.declared_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
     } else {
         ty = p.matched_type(index, mut known, start)
     }
-    p.part_type(index, start, ty, id)
+    ty
 }
 
 fn settled(v: Value) -> str { if v.fails == .No { v.ty.clone() } else { "" } }
@@ -677,7 +777,7 @@ fn Page.matched_type(p: Page, index: Index, mut known: Known, arm: u64) -> str {
     if v.next == brace { settled(v) } else { "" }
 }
 
-/// The type of the name at token `id` in the pattern at token `from`, which takes apart a `ty`.
+/// The type of the part that starts at token `id` in the pattern at token `from`, which takes apart a `ty`.
 fn Page.part_type(p: Page, index: Index, from: u64, whole: str, id: u64) -> str {
     let i = from
     let ty = whole.clone()
@@ -753,6 +853,6 @@ fn Page.callee(p: Page, index: Index, mut known: Known, i: u64) -> Option<Callee
         }
     }
     if i == 0 || !p.is_dot(i - 1) { return .None }
-    let at = method_of(index, p.before_dot(index, mut known, i - 1), p.text(i)) ?? { return .None }
+    let at = method_of(index, p.own_bounds(index, i), p.before_dot(index, mut known, i - 1), p.text(i)) ?? { return .None }
     .Some(Callee { symbol: at, bound: true })
 }

@@ -63,28 +63,18 @@ pub fn fields_of(sig: str, inside: bool) -> Vec<(str, str)> {
     out
 }
 
-/// The variants in an enum signature.
+/// The variants in an enum signature. They may stand apart by commas, or just by lines.
 pub fn variants_of(sig: str) -> Vec<str> {
     let out: Vec<str> = []
-    let i = sig.find("{") ?? { return out }
-    let depth: u64 = 0
-    let ready = false
-    while i < sig.len() {
-        let b = sig.byte(i)
-        if b == '{' || b == '(' {
-            depth += 1
-            ready = depth == 1
-        } else if b == '}' || b == ')' {
-            if depth > 0 { depth -= 1 }
-        } else if b == ',' && depth == 1 {
-            ready = true
-        } else if ready && is_ident(b) {
-            let name = path_after(sig, i)
-            i += name.len()
-            out.push(move name)
-            ready = false
-            continue
-        }
+    let list = tokens(sig)
+    let i = list.find_index { t => is_mark(t, '{') } ?? { return out }
+    let end = bracket_end(list, i)
+    i += 1
+    while i + 1 < end {
+        let last = list[i - 1]
+        if is_mark(list[i], '(') || is_mark(list[i], '[') || is_mark(list[i], '{') { i = bracket_end(list, i); continue }
+        // Neither the `why` of `@why(..)` nor a part of its path is a variant.
+        if list[i].tok == .Name && !is_mark(last, '@') && !is_mark(last, DOT) && !is_mark(last, '=') { out.push(word_of(sig, list, i)) }
         i += 1
     }
     out
@@ -111,6 +101,7 @@ fn sort_of(kind: Kind) -> Sort {
         .Const => .Constant
         .Service => .Trait
         .Layer => .Type
+        .Impl => .Type
     }
 }
 
@@ -125,7 +116,7 @@ fn Items.add(mut out: Items, move item: Item) {
 fn children(index: Index, home: str, mut out: Items) {
     let prefix = "${home}."
     for s in index.list {
-        if !s.path.starts_with(prefix) { continue }
+        if s.kind == .Impl || !s.path.starts_with(prefix) { continue }
         let from = prefix.len()
         let dot = s.path.find_from(".", from) ?? s.path.len()
         let label = s.path[from..dot].clone()
@@ -182,13 +173,19 @@ fn plain(index: Index, space: str, src: str, start: u64, mut out: Items) {
     }
 }
 
-/// The fields and methods of a value of type `ty`.
-fn members(index: Index, space: str, ty: str, mut out: Items) {
+/// The fields and methods of a value of type `ty`. `own` is what `traits_of` needs.
+fn members(index: Index, space: str, own: Vec<Bound>, ty: str, mut out: Items) {
     if lookup(index, head_of(ty)) is .Some(at) {
         let inside = join_path(space, "").starts_with(join_path(parent_of(index.list[at].path), ""))
         for f in fields_of(index.list[at].sig, inside) { out.add(Item { label: f.0.clone(), sort: .Field, detail: f.1.clone(), doc: "" }) }
     }
     for home in homes_of(ty) { methods(index, home, ty, mut out) }
+    for t in traits_of(index, own, ty, "", 0) {
+        let home = head_of(t)
+        for s in index.list {
+            if parent_of(s.path) == home && on_self(index, s) { out.add(Item { label: last_segment(s.path), sort: .Method, detail: s.sig.clone(), doc: s.doc.clone() }) }
+        }
+    }
 }
 
 /// What to offer at byte `at` of `src`.
@@ -207,7 +204,7 @@ pub fn complete(index: Index, src: str, at: u64) -> Vec<Item> {
     if page.list.find_index({ t => is_mark(t, DOT) && t.from == last }) is .Some(dot) {
         let ty = page.before_dot(index, mut Known.new(), dot)
         if has_type(ty) {
-            members(index, space, ty, mut out)
+            members(index, space, page.own_bounds(index, dot), ty, mut out)
             return move out.list
         }
     }

@@ -5,13 +5,35 @@
 namespace auga
 
 /// Every known declaration, and where each path is in the list.
-pub struct Index { pub list: Vec<Symbol>, at: Map<str, u64> }
+pub struct Index { pub list: Vec<Symbol>, at: Map<str, u64>, impls: Vec<Impl> }
+
+/// `impl<I: std.Iter<T>> std.Iter<T> for Take<I>`: type `ty` has `has`, when `bounds` hold.
+struct Impl { bounds: Vec<Bound>, has: str, ty: str }
+
+/// Type parameter `name` has the trait `has`, such as `std.Iter<'T>`.
+struct Bound { name: str, has: str }
 
 pub fn Index.new(move list: Vec<Symbol>) -> Index {
     let at: Map<str, u64> = Map.new()
     // Files listed later win, so open buffers go last.
-    for i in 0..list.len() { at.insert(list[i].path.clone(), i) }
-    Index { list, at }
+    for i in 0..list.len() { if list[i].kind != .Impl { at.insert(list[i].path.clone(), i) } }
+    let index = Index { list, at, impls: [] }
+    let impls: Vec<Impl> = []
+    for s in index.list { if s.kind == .Impl { if read_impl(index, s) is .Some(found) { impls.push(found) } } }
+    index.impls = move impls
+    index
+}
+
+fn read_impl(index: Index, s: Symbol) -> Option<Impl> {
+    let r = TypeReader.of(s.sig, parent_of(s.path))
+    r.at = 1
+    let bounds = r.read_generics(index)
+    let has = r.read(index, 0)
+    if !spells(r.src, r.token(r.at), "for") { return .None }
+    r.at += 1
+    let ty = r.read(index, 0)
+    if !has_type(has) || !has_type(ty) { return .None }
+    .Some(Impl { bounds, has, ty })
 }
 
 const SCALARS: str = "str bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64"
@@ -77,10 +99,12 @@ fn with_args(path: str, args: Vec<str>) -> str {
     out
 }
 
-/// Reads types out of tokens. Words in `names` are type parameters, written `'T` in the result.
-struct TypeReader { src: str, list: Vec<Token>, space: str, names: Vec<str>, at: u64 }
+/// Reads types out of tokens. Words in `names` are type parameters, written `'T` in the result: they
+/// stand for something yet to be found. Those in `own` belong to the code being read, where `T` is a
+/// type like any other and stays `T`. `me` is what `Self` means there.
+struct TypeReader { src: str, list: Vec<Token>, space: str, names: Vec<str>, own: Vec<str>, me: str, at: u64 }
 
-fn TypeReader.of(src: str, space: str) -> TypeReader { TypeReader { src: src.clone(), list: tokens(src), space: space.clone(), names: [], at: 0 } }
+fn TypeReader.of(src: str, space: str) -> TypeReader { TypeReader { src: src.clone(), list: tokens(src), space: space.clone(), names: [], own: [], me: "_", at: 0 } }
 
 fn TypeReader.token(r: TypeReader, i: u64) -> Token { token_in(r.list, i) }
 
@@ -173,6 +197,8 @@ fn TypeReader.read_plain(mut r: TypeReader, index: Index, depth: u64) -> str {
     let args: Vec<str> = []
     if r.sees('<') { args = r.read_list(index, '>', depth) }
     if r.names.contains(path) { return "'$path" }
+    if r.own.contains(path) { return path }
+    if path == "Self" { return r.me.clone() }
     if is_scalar(path) { return path }
     let at = resolve(index, r.space, path) ?? { return "_" }
     let kind = index.list[at].kind
@@ -201,19 +227,69 @@ fn TypeReader.read_list(mut r: TypeReader, index: Index, close: u8, depth: u64) 
 
 /// Moves to the name in a declaration and past it and its type parameters, which go into `names`.
 fn TypeReader.skip_head(mut r: TypeReader) {
+    r.skip_name()
+    let end = generics_end(r.list, r.at)
+    for g in generics_at(r.list, r.at) { r.names.push(word_of(r.src, r.list, g)) }
+    r.at = end
+}
+
+/// Moves past the type parameters at the reader's place, and gives what each must be.
+fn TypeReader.read_generics(mut r: TypeReader, index: Index) -> Vec<Bound> {
+    let end = generics_end(r.list, r.at)
+    let all = generics_at(r.list, r.at)
+    // A bound may name a parameter that comes later.
+    for g in all { r.names.push(word_of(r.src, r.list, g)) }
+    let out: Vec<Bound> = []
+    for g in all { r.read_bounds(index, g, "'${word_of(r.src, r.list, g)}", mut out) }
+    r.at = end
+    out
+}
+
+/// Reads `A<B> + C` after the parameter at token `g`, if it has bounds.
+fn TypeReader.read_bounds(mut r: TypeReader, index: Index, g: u64, name: str, mut into: Vec<Bound>) {
+    r.at = g + 1
+    while r.sees(':') || r.sees('+') {
+        r.at += 1
+        let has = r.read(index, 0)
+        if has_type(has) { into.push(Bound { name: name.clone(), has }) }
+    }
+}
+
+fn word_of(src: str, list: Vec<Token>, i: u64) -> str { src[list[i].from..list[i].to].clone() }
+
+/// The names that `<T, K: std.Ord>` at token `i` declares. None when there is no `<`.
+fn generics_at(list: Vec<Token>, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !is_mark(token_in(list, i), '<') { return out }
+    let depth: u64 = 0
+    for j in i..generics_end(list, i) {
+        let last = token_in(list, j - 1)
+        if is_mark(list[j], '<') { depth += 1 }
+        if is_mark(list[j], '>') { depth -= 1 }
+        if depth == 1 && list[j].tok == .Name && (is_mark(last, ',') || (j == i + 1)) { out.push(j) }
+    }
+    out
+}
+
+/// The token after the type parameters at token `i`, or `i` when there are none.
+fn generics_end(list: Vec<Token>, i: u64) -> u64 {
+    if !is_mark(token_in(list, i), '<') { return i }
+    let depth: u64 = 0
+    let j = i
+    while j < list.len() {
+        if is_mark(list[j], '<') { depth += 1 }
+        if is_mark(list[j], '>') { depth -= 1 }
+        j += 1
+        if depth == 0 { break }
+    }
+    j
+}
+
+/// Moves to the name in a declaration and past it.
+fn TypeReader.skip_name(mut r: TypeReader) {
     while r.at < r.list.len() && !(r.token(r.at).tok == .Name && kind_of(r.word()) is .Some(_)) { r.at += 1 }
     r.at += 2
     while r.sees('.') { r.at += 2 }
-    if !r.sees('<') { return }
-    let depth: u64 = 0
-    while r.at < r.list.len() {
-        let last = r.token(r.at - 1)
-        if r.sees('<') { depth += 1 }
-        if r.sees('>') { depth -= 1 }
-        if depth == 1 && r.token(r.at).tok == .Name && (is_mark(last, '<') || is_mark(last, ',')) { r.names.push(r.word()) }
-        r.at += 1
-        if depth == 0 { break }
-    }
 }
 
 /// `(name, type)` for each field in the braces at the reader's place.
@@ -238,11 +314,24 @@ fn TypeReader.read_fields(mut r: TypeReader, index: Index) -> Vec<(str, str)> {
 @derive(Copy, Eq)
 enum Failing { No, Maybe, Yes }
 
-struct Signature { names: Vec<str>, params: Vec<str>, gives: str, fails: Failing }
+struct Signature { names: Vec<str>, bounds: Vec<Bound>, params: Vec<str>, gives: str, fails: Failing, error: str }
 
 fn signature_of(index: Index, s: Symbol) -> Signature {
     let r = TypeReader.of(s.sig, parent_of(s.path))
-    r.skip_head()
+    r.skip_name()
+    // What a trait declares works on any `Self` that has the trait, and may name its parameters.
+    let owner = trait_type(index, parent_of(s.path))
+    let bounds: Vec<Bound> = []
+    if !owner.is_empty() {
+        for a in args_of(owner) { r.names.push(a[1..a.len()].clone()) }
+        r.names.push("Self")
+        bounds.push(Bound { name: "'Self", has: owner })
+    }
+    let given = r.names.len()
+    bounds.append_move(r.read_generics(index))
+    // Those of the function itself come first: they are the ones a call can write out.
+    let names = r.names[given..r.names.len()].to_vec()
+    for n in r.names[0..given] { names.push(n.clone()) }
     let params: Vec<str> = []
     if r.sees('(') {
         let end = bracket_end(r.list, r.at)
@@ -265,14 +354,28 @@ fn signature_of(index: Index, s: Symbol) -> Signature {
         gives = r.read(index, 0)
     }
     let fails: Failing = .No
+    let error = ""
     while r.at < r.list.len() {
         if spells(r.src, r.token(r.at), "fails") {
             r.at += 1
             fails = if r.names.contains(r.word()) || passes_on(r, params, r.at) { .Maybe } else { .Yes }
+            if fails == .Yes {
+                // Of several errors, or one passed on, we can't say which it is.
+                let all: Vec<str> = if r.sees('{') { r.read_list(index, '}', 0) } else { [r.read(index, 0)] }
+                if all.len() == 1 { error = all[0].clone() }
+                break
+            }
         }
         r.at += 1
     }
-    Signature { names: r.names.clone(), params, gives, fails }
+    Signature { names, bounds, params, gives, fails, error }
+}
+
+/// `kvisl.Step<'A, 'B>` for the path of that trait, or "" when `path` isn't a trait.
+fn trait_type(index: Index, path: str) -> str {
+    let at = lookup(index, path) ?? { return "" }
+    if index.list[at].kind != .Trait { return "" }
+    with_args(path, ["'$n" for n in names_of(index.list[at])])
 }
 
 /// Whether the failure named at token `at` is that of a function among the parameters. Its name needs
@@ -389,14 +492,71 @@ fn takes(s: Signature, ty: str) -> bool {
     fits(s.params[0], ty, mut Map.new())
 }
 
+const MAX_BOUNDS: u64 = 6
+
+/// The traits of type `ty`, with their type arguments; only `only`, unless that is "". `own` says which
+/// traits the type parameters in the code being read have.
+fn traits_of(index: Index, own: Vec<Bound>, ty: str, only: str, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if !has_type(ty) || depth > MAX_BOUNDS { return out }
+    for b in own { if b.name == ty && (only.is_empty() || head_of(b.has) == only) { out.push(b.has.clone()) } }
+    let head = head_of(ty)
+    for i in index.impls {
+        if head_of(i.ty) != head || (!only.is_empty() && head_of(i.has) != only) { continue }
+        let binds: Map<str, str> = Map.new()
+        if !fits(i.ty, ty, mut binds) || !learn(index, own, i.bounds, mut binds, depth + 1) { continue }
+        let has = fill(i.has, binds)
+        if !out.contains(has) { out.push(has) }
+    }
+    out
+}
+
+/// The trait `name` of type `ty` with its type arguments, or "" when `ty` doesn't have it exactly once.
+fn trait_of(index: Index, own: Vec<Bound>, ty: str, name: str, depth: u64) -> str {
+    let all = traits_of(index, own, ty, name, depth)
+    if all.len() == 1 { all[0].clone() } else { "" }
+}
+
+/// Finds type parameters through the bounds of others: with `I: std.Iter<T>` and a known `I`, that `T`
+/// follows. False when a bound can't hold.
+fn learn(index: Index, own: Vec<Bound>, bounds: Vec<Bound>, mut binds: Map<str, str>, depth: u64) -> bool {
+    // What one bound tells may be what the next one needs.
+    for _round in 0..bounds.len() {
+        let before = binds.len()
+        for b in bounds {
+            if !b.has.contains("'") { continue }
+            let ty = fill(b.name, binds)
+            let has = trait_of(index, own, ty, head_of(b.has), depth)
+            if !has.is_empty() && !fits(b.has, has, mut binds) { return false }
+        }
+        if binds.len() == before { break }
+    }
+    true
+}
+
 /// The function `name` that takes a value of type `ty` before the dot.
-fn method_of(index: Index, ty: str, name: str) -> Option<u64> {
+fn method_of(index: Index, own: Vec<Bound>, ty: str, name: str) -> Option<u64> {
     for home in homes_of(ty) {
         let at = lookup(index, join_path(home, name)) ?? { continue }
         if index.list[at].kind != .Fn { continue }
         if takes(signature_of(index, index.list[at]), ty) { return .Some(at) }
     }
-    .None
+    let found: Option<u64> = .None
+    for t in traits_of(index, own, ty, "", 0) {
+        let at = lookup(index, join_path(head_of(t), name)) ?? { continue }
+        if !on_self(index, index.list[at]) { continue }
+        // Two traits with the same name in them: we can't tell which.
+        if found is .Some(other) && other != at { return .None }
+        found = .Some(at)
+    }
+    found
+}
+
+/// Whether a trait's function is called with a dot.
+fn on_self(index: Index, s: Symbol) -> bool {
+    if s.kind != .Fn { return false }
+    let sig = signature_of(index, s)
+    !sig.params.is_empty() && sig.params[0] == "'Self"
 }
 
 /// Where the methods of `ty` are declared. `str` and other built-in types keep theirs in a `std` module.

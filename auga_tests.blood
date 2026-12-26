@@ -492,3 +492,179 @@ test "a function that is passed in can be called" {
     assert has(labels("${head}risky(1)?.|\n}"), "qty")
     assert !has(labels("${head}risky(1).|\n}"), "qty")
 }
+
+const ITER: str = """
+trait std.Iter<T>
+fn std.Iter.next(mut s: Self) -> Option<T> from {}
+struct std.text.Char { code: u32 }
+struct std.text.Chars { priv raw: str }
+fn std.text.chars(s: str) -> std.text.Chars
+fn std.text.Char.is_digit(c: std.text.Char) -> bool
+impl std.Iter<std.text.Char> for std.text.Chars
+"""
+
+/// Operators over anything that gives items, as a library might have them.
+const FLOW: str = """
+namespace flow
+pub trait Step<A, B> {
+    fn step(mut f: Self, move item: A) -> B from {}
+}
+pub trait Named {
+    fn name(n: Self) -> str
+}
+pub struct Take<I> { source: I }
+pub struct Scan<F, I> { f: F, source: I }
+pub fn take<T: std.Clone, I: std.Iter<T>>(move source: I) -> Take<I> { Take { source: move source } }
+pub fn all<T, I: std.Iter<T>>(move source: I) -> Vec<T> { [] }
+impl<T: std.Clone, I: std.Iter<T>> std.Iter<T> for Take<I> {
+    fn next(mut s: Self) -> Option<T> { s.source.next() }
+}
+impl<A, B, F: Step<A, B>, I: std.Iter<A>> std.Iter<B> for Scan<F, I> {
+    fn next(mut s: Self) -> Option<B> { .None }
+}
+pub struct Orders { left: u64 }
+impl std.Iter<shop.cart.Line> for Orders {
+    fn next(mut s: Self) -> Option<shop.cart.Line> { .None }
+}
+pub struct Items {}
+impl Step<shop.cart.Line, shop.cart.Item> for Items {
+    fn step(mut f: Self, move item: shop.cart.Line) -> shop.cart.Item { move item.item }
+}
+pub struct Two {}
+impl std.Iter<shop.cart.Line> for Two {
+    fn next(mut s: Self) -> Option<shop.cart.Line> { .None }
+}
+impl std.Iter<shop.cart.Item> for Two {
+    fn next(mut s: Self) -> Option<shop.cart.Item> { .None }
+}
+"""
+
+/// Completes at the `|` in `src`, which can use `FLOW`.
+fn flowing(src: str) -> Vec<str> {
+    let at = src.find("|") ?? 0
+    let text = src.replace("|", "")
+    let all: Vec<Symbol> = []
+    read_sig(STD, "std", mut all)
+    read_sig(ITER, "std", mut all)
+    read_source(SHOP, "/p/cart.blood", mut all)
+    read_source(FLOW, "/p/flow.blood", mut all)
+    read_source(text, "/p/here.blood", mut all)
+    [i.label.clone() for i in complete(Index.new(move all), text, at)]
+}
+
+fn piped(body: str) -> Vec<str> { flowing("namespace a\nfn f(orders: flow.Orders, two: flow.Two, items: flow.Items) {\n$body\n}") }
+
+test "a trait's implementations say what a type parameter is" {
+    assert has(piped("let all = flow.all(move orders)\nall[0].|"), "qty")
+    // Through an `impl` with bounds of its own.
+    assert has(piped("let all = flow.all(flow.take(move orders))\nall[0].|"), "qty")
+    assert has(piped("let s = flow.Scan<flow.Items, flow.Orders> { f: move items, source: move orders }\nflow.all(move s)[0].|"), "name")
+    // Two answers are none.
+    assert piped("let all = flow.all(move two)\nall[0].|").is_empty()
+    assert piped("let all = flow.all(7)\nall[0].|").is_empty()
+}
+
+test "a for loop walks whatever has std.Iter" {
+    assert has(piped("for o in orders { o.| }"), "qty")
+    assert has(piped("for o in flow.take(move orders) { o.item.| }"), "name")
+    assert has(piped("for c in std.text.chars(\"a\") { c.| }"), "is_digit")
+    assert piped("for o in two { o.| }").is_empty()
+    assert piped("for o in items { o.| }").is_empty()
+}
+
+test "a trait's functions are called with a dot" {
+    assert has(piped("orders.|"), "next") && has(piped("orders.|"), "left")
+    assert has(piped("if move orders.next() is .Some(o) { o.| }"), "qty")
+    assert has(piped("let i = items.step(orders.next()?)\ni.|"), "name")
+    assert !has(piped("items.|"), "next")
+}
+
+test "type parameters are types inside the code that declares them" {
+    let head = "namespace a\nstruct Box<F, I> { f: F, source: I }\n"
+    // By their own bounds, in a function and in an `impl`.
+    assert has(flowing("${head}fn f<I: std.Iter<shop.cart.Line>>(move s: I) { for l in s { l.| } }"), "qty")
+    assert has(flowing("${head}fn f<T: flow.Named, I: std.Iter<T>>(move s: I) { for l in s { l.| } }"), "name")
+    let block = "impl<T: flow.Named, F: flow.Step<T, shop.cart.Line>, I: std.Iter<T>> std.Iter<shop.cart.Line> for Box<F, I> {\n    fn next(mut s: Self) -> Option<shop.cart.Line> {\n"
+    assert has(flowing("$head$block        s.|\n    }\n}"), "source")
+    assert has(flowing("$head$block        let .Some(item) = move s.source.next() else { return .None }\n        item.|\n    }\n}"), "name")
+    assert has(flowing("$head$block        let l = s.f.step(s.source.next()?)\n        l.|\n    }\n}"), "qty")
+    // Another item's `T` says nothing.
+    assert flowing("${head}fn g<T: flow.Named>(t: T) {}\nfn f<T>(t: T) { t.| }").is_empty()
+    // `Self` in a trait has that trait.
+    assert has(flowing("${head}trait Loud {\n    fn shout(l: Self) -> str { l.| }\n}"), "shout")
+}
+
+test "labels in a row are one argument" {
+    let head = "namespace a\nstruct How { seed: u64, trials: u64 }\nfn run(how: How, f: shop.cart.Line -> bool) {}\n"
+    assert has(flowing("${head}fn f() { run(seed: 1, trials: 2) { l => l.| } }"), "qty")
+}
+
+test "what a call fails with is in the Err that try gives" {
+    let head = "namespace a\nstruct Bad { why: str }\nfn one() -> u64 fails { Bad } { 1 }\nfn two(n: u64) -> u64 fails { Bad, std.NotFound } { n }\nfn more(n: u64) -> u64 fails { Bad } { n }\n"
+    assert has(flowing("${head}fn f() { match (try one()) { .Ok(n) => {}, .Err(e) => { e.| } } }"), "why")
+    assert has(flowing("${head}fn f() { if (try one()) is .Err(e) { e.| } }"), "why")
+    // One of several, or of an argument's own.
+    assert flowing("${head}fn f() { match (try two(1)) { .Ok(n) => {}, .Err(e) => { e.| } } }").is_empty()
+    assert flowing("${head}fn f() { match (try more(two(1)?)) { .Ok(n) => {}, .Err(e) => { e.| } } }").is_empty()
+}
+
+test "variants may stand on lines of their own" {
+    let head = "namespace a\nenum Bad {\n    @why(\"x\") Api { code: u64, tag: str }\n    Lost\n    Late(u8)\n}\nfn Bad.passes(b: Bad) -> bool { true }\n"
+    let all = sample_with(head)
+    assert variants_of(all.list[lookup(all, "a.Bad") ?? 0].sig) == ["Api", "Lost", "Late"]
+    let text = "${head}fn f() { assert Bad.Api { code: 1, tag: \"\" }.passes() == Bad.Lost.passes() }"
+    let files: Map<str, str> = Map.new()
+    files.insert("/p/here.blood", text.clone())
+    assert references(sample_with(text), files, "/p/here.blood", (text.find("passes") ?? 0) + 1).len() == 3
+}
+
+test "references: a variant in a pattern doesn't need its enum's name" {
+    let head = "namespace shop.cart\nfn f(s: State, all: Vec<State>) {\n"
+    assert marked("${head}g(State.|Open)\nif s is .Open {}\nmatch s { .Void(n) => 1, .Paid { at } | .Open => 2 }\n}") == "${head}g(State.<Open>)\nif s is .<Open> {}\nmatch s { .Void(n) => 1, .Paid { at } | .<Open> => 2 }\n}"
+    // Nested, and from the pattern itself. The one that isn't in a pattern is left out.
+    assert marked_at("${head}if all.first() is .Some(.^Open) { g(.Open) }\nif all[0] is .Open {}\n}", "^") == "${head}if all.first() is .Some(.<Open>) { g(.Open) }\nif all[0] is .<Open> {}\n}"
+    assert marked("${head}if mystery is .|Open {}\n}") == "${head}if mystery is .Open {}\n}"
+}
+
+fn told(uri: str) -> str { "{\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":[{\"uri\":\"$uri\",\"type\":2}]}}" }
+
+/// A project whose only file, `/p/b.blood`, holds `src`.
+fn on_disk(src: str) -> Project {
+    let list: Vec<Symbol> = []
+    read_source(src, "/p/b.blood", mut list)
+    let files: Map<str, str> = Map.new()
+    files.insert("/p/b.blood", src.clone())
+    Project { index: Index.new(move list), files }
+}
+
+test "files that change on disk are read again, except open ones" {
+    let state = State.new()
+    let old = "namespace b\nfn old() {}"
+    let new = "namespace b\nfn new() {}"
+    let start = handle(mut state, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///p\",\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}}") { _root => on_disk(old) }
+    assert start.is_some() && lookup(state.index, "b.old").is_some()
+    let ask = handle(mut state, "{\"method\":\"initialized\",\"params\":{}}") { _root => on_disk(old) } ?? ""
+    assert ask.contains("client/registerCapability") && ask.contains("**/*.blood")
+    assert str_at(std.json.Value.parse(ask)?, "id") == "watch"
+    // The editor's answer to that needs none.
+    assert handle(mut state, "{\"id\":\"watch\",\"result\":null}") { _root => on_disk(old) } is .None
+    assert handle(mut state, told("file:///p/b.blood")) { root => assert root == "/p"; on_disk(new) } is .None
+    assert lookup(state.index, "b.new").is_some() && lookup(state.index, "b.old").is_none()
+    assert state.files.get_cloned("/p/b.blood") == .Some(new)
+    // Open: what the editor shows counts, whatever is on disk.
+    let shown = "namespace b\\nfn shown() {}"
+    let _ = handle(mut state, "{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/b.blood\",\"text\":\"$shown\"}}}") { _root => on_disk(old) }
+    for path in ["b.blood", "c.blood", "package.blood"] {
+        let _ = handle(mut state, told("file:///p/$path")) { _root => on_disk(old) }
+        assert lookup(state.index, "b.shown").is_some() && lookup(state.index, "b.old").is_none()
+    }
+    // Closed without saving: the disk counts again.
+    let _ = handle(mut state, "{\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/b.blood\"}}}") { _root => on_disk(old) }
+    assert lookup(state.index, "b.old").is_some() && lookup(state.index, "b.shown").is_none()
+}
+
+test "an editor that can't be asked to watch isn't" {
+    let state = State.new()
+    let _ = handle(mut state, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///p\"}}") { _root => on_disk("") }
+    assert handle(mut state, "{\"method\":\"initialized\",\"params\":{}}") { _root => on_disk("") } is .None
+}

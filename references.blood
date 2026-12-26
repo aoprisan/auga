@@ -1,7 +1,7 @@
 /// Find references: gives every name a key that says what it means, then compares keys.
 ///
 /// A name whose meaning isn't evident, such as a method on a value of unknown type, has no key and is
-/// left out.
+/// left out. So is a variant without its enum's name, such as `.Paid`, outside a pattern.
 namespace auga
 
 /// A place in a file, in bytes.
@@ -76,12 +76,18 @@ fn Page.path_key(p: Page, index: Index, mut known: Known, i: u64) -> str {
         }
     }
     if i == 0 || !p.is_dot(i - 1) { return "" }
+    if p.roles[i].from != NOWHERE {
+        // `.Paid` in a pattern.
+        let of = p.part_type(index, p.roles[i].from, p.taken_apart(index, mut known, p.roles[i].from), i - 1)
+        let at = lookup(index, head_of(of)) ?? { return "" }
+        return if index.list[at].kind == .Enum && variants_of(index.list[at].sig).contains(name) { "${index.list[at].path}#$name" } else { "" }
+    }
     let ty = p.before_dot(index, mut known, i - 1)
     if !has_type(ty) { return "" }
     if !p.call_at(i, true).is_call {
         for f in struct_fields(index, ty) { if f.0 == name { return "${head_of(ty)}#$name" } }
     }
-    let at = method_of(index, ty, name) ?? { return "" }
+    let at = method_of(index, p.own_bounds(index, i), ty, name) ?? { return "" }
     index.list[at].path.clone()
 }
 
