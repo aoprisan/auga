@@ -38,6 +38,9 @@ fn std.Vec.push<T>(mut v: Vec<T>, move x: T)
 fn std.Vec.first<T: std.Clone>(v: Vec<T>) -> std.Option<T>
 fn std.Vec.take_at<T>(mut v: Vec<T>, i: u64) -> T fails { std.NotFound }
 fn std.Vec.zip<A, B>(a: Vec<A>, b: Vec<B>) -> Vec<(A, B)>
+fn std.Vec.find_index<T>(v: Vec<T>, pred: T -> bool) -> std.Option<u64>
+fn std.Vec.map<T, U>(move v: Vec<T>, f: (move T) -> U fails E) -> Vec<U> fails E
+fn std.Vec.fold<T, A>(v: Vec<T>, move init: A, f: (move A, T) -> A from {} fails E) -> A fails E
 struct std.Map<K, V> { priv raw: u64 }
 fn std.Map.entries<K, V>(m: Map<K, V>) -> Vec<(K, V)>
 enum std.Option<T> { None, Some { value: T } }
@@ -59,10 +62,11 @@ fn sample_with(src: str) -> Index {
     Index.new(move out)
 }
 
-/// Completes at the `|` in `src`.
+/// Completes at the `|` in `src`, or at `<>` where there are other bars.
 fn labels(src: str) -> Vec<str> {
-    let at = src.find("|") ?? 0
-    let text = src.replace("|", "")
+    let mark = if src.contains("<>") { "<>" } else { "|" }
+    let at = src.find(mark) ?? 0
+    let text = src.replace(mark, "")
     let out: Vec<str> = []
     for i in complete(sample(), text, at) { out.push(i.label.clone()) }
     out
@@ -455,4 +459,36 @@ test "type parameters may stand one to a line" {
 test "code quoted in a long string declares nothing" {
     let all = sample_with("namespace a\nconst SAMPLE: str = \"\"\"\nfn quoted() -> u8\n\"\"\"\nfn real() {}")
     assert lookup(all, "a.quoted").is_none() && lookup(all, "a.real").is_some()
+}
+
+test "a closure's parameters have the types the call gives them" {
+    assert has(inside("lines.find_index { l => l.| }"), "qty")
+    assert has(inside("lines.find_index({ l => l.item.| })"), "name")
+    assert has(inside("lines.find_index(|l| l.<>)"), "qty")
+    assert has(inside("lines.find_index(|l| { l.item.<> })"), "name")
+    assert has(inside("std.Vec.find_index(lines, { l => l.| })"), "qty")
+    // The second of two, with the first decided by another argument.
+    assert has(inside("lines.fold(by, { sum, l => l.| })"), "qty")
+    assert has(inside("lines.fold(by, { sum, l => sum.| })"), "entries")
+    assert has(inside("lines.fold(by, |sum, l| sum.<>)"), "entries")
+    assert has(inside("lines.fold(by) { sum, l => l.| }"), "qty")
+    assert inside("nobody_knows { l => l.| }").is_empty()
+    // One more than the call gives.
+    assert inside("lines.find_index { l, x => x.| }").is_empty()
+}
+
+test "what a closure gives decides the type of the call" {
+    assert has(inside("let a = lines.map { l => l.item }\na[0].|"), "name")
+    assert has(inside("let a = lines.map(|l| l.item)\na[0].<>"), "name")
+    assert has(inside("let a = lines.map { l =>\nlet i = l.item\ni\n}\na[0].|"), "name")
+    assert has(inside("lines.map({ (l: Line) -> Item => pick(l) }).map { i => i.| }"), "name")
+    // This one can fail, so there is nothing yet to index.
+    assert inside("let a = lines.map { l => lines.take_at(1)? }\na[0].|").is_empty()
+}
+
+test "a function that is passed in can be called" {
+    let head = "namespace shop.cart\nfn f(sure: u64 -> Line, risky: u64 -> Line fails Bad) {\n"
+    assert has(labels("${head}sure(1).|\n}"), "qty")
+    assert has(labels("${head}risky(1)?.|\n}"), "qty")
+    assert !has(labels("${head}risky(1).|\n}"), "qty")
 }

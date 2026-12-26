@@ -142,12 +142,41 @@ fn Page.branches(p: Page, index: Index, mut known: Known, i: u64) -> Value {
             if is_mark(p.list[end], '{') { j = end }
             end = bracket_end(p.list, j)
         }
-        let v = p.value_of(index, mut known, j + 1, false)
-        if !is_whole(found) && v.next + 1 == end && v.fails == .No && has_type(v.ty) { found = v.ty.clone() }
+        if !is_whole(found) {
+            let ty = p.block_type(index, mut known, j + 1, end - 1)
+            if has_type(ty) { found = ty }
+        }
         if !p.word(end, "else") { return plain_value(found, end) }
         at = end + 1
         if at >= p.list.len() { return plain_value("", at) }
     }
+}
+
+/// The type of the last statement from token `from` up to token `end`, or "".
+fn Page.block_type(p: Page, index: Index, mut known: Known, from: u64, end: u64) -> str {
+    let start = from
+    let j = from
+    while j < end {
+        let t = p.list[j]
+        if is_mark(t, ';') {
+            start = j + 1
+        } else if t.fresh && j > start && ends_value(p.src, p.list[j - 1]) && !p.goes_on(j) {
+            start = j
+        }
+        j = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(p.list, j) } else { j + 1 }
+    }
+    if start >= end { return "" }
+    let v = p.value_of(index, mut known, start, false)
+    if v.next == end { settled(v) } else { "" }
+}
+
+/// Whether token `i`, first on its line, continues the statement before it.
+fn Page.goes_on(p: Page, i: u64) -> bool {
+    let t = p.list[i]
+    if p.any_word(i, "else is catch") { return true }
+    if is_mark(t, DOT) { return !is_upper(p.token(i + 1)) && !is_mark(p.token(i + 1), '{') }
+    if t.tok != .Mark { return t.tok != .Name && t.tok != .Number && t.tok != .Text }
+    !(t.byte == '-' || t.byte == '!' || t.byte == '(' || t.byte == '[' || t.byte == '{' || t.byte == '@' || t.byte == '&')
 }
 
 /// The value at `i` and the calls, fields and indexes after it, up to token `stop`.
@@ -159,6 +188,11 @@ fn Page.chain(p: Page, index: Index, mut known: Known, i: u64, stop: u64, header
         let t = p.list[j]
         if is_mark(t, '?') {
             v = plain_value(unwrapped(v), j + 1)
+            continue
+        }
+        if p.follows(j, '(') && is_function(v.ty) {
+            let gives = gives_of(v.ty)
+            v = Value { ty: if gives == "_" { "" } else { gives }, next: bracket_end(p.list, j), fails: if v.ty.starts_with("fn!") { .Yes } else { .No } }
             continue
         }
         if p.follows(j, '[') {
@@ -229,34 +263,186 @@ fn Page.call_at(p: Page, i: u64, header: bool) -> Args {
 /// The result of calling `s`, whose first argument is of type `first` if it came before a dot.
 fn Page.call(p: Page, index: Index, mut known: Known, s: Symbol, first: str, args: Args) -> Value {
     let sig = signature_of(index, s)
+    let ty = fill(sig.gives, p.bindings(index, mut known, sig, first, args, sig.gives, NOWHERE))
+    let fails: Failing = if sig.fails == .Maybe && p.never_fails(sig, first, args) { .No } else { sig.fails }
+    Value { ty: if ty == "_" { "" } else { ty }, next: args.next, fails }
+}
+
+/// Where each argument of a call starts. A block after the brackets is the last one.
+fn Page.arguments(p: Page, args: Args) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if args.open != NOWHERE {
+        let end = bracket_end(p.list, args.open)
+        let j = args.open + 1
+        while j + 1 < end {
+            out.push(j)
+            j = p.next_part(j, end)
+        }
+        if end < args.next { out.push(end) }
+    } else if args.is_call {
+        if p.bracket_start(args.next - 1) is .Some(block) { out.push(block) }
+    }
+    out
+}
+
+/// Whether a closure starts at token `i`.
+fn Page.is_closure(p: Page, i: u64) -> bool {
+    let t = p.token(i)
+    is_mark(t, '{') || is_mark(t, '|') || (t.tok == .Op && t.byte == '|')
+}
+
+/// What the type parameters in `want` stand for in a call. Leaves out the closure at token `skip` and
+/// those after it: its own parameters are what we are after.
+fn Page.bindings(p: Page, index: Index, mut known: Known, sig: Signature, first: str, args: Args, want: str, skip: u64) -> Map<str, str> {
     let binds: Map<str, str> = Map.new()
     if args.angle != NOWHERE {
         let r = TypeReader { src: p.src.clone(), list: p.list.clone(), space: p.space.clone(), names: [], at: args.angle }
         let given = r.read_list(index, '>', 0)
         for k in 0..given.len() { if k < sig.names.len() { binds.insert(sig.names[k].clone(), given[k].clone()) } }
     }
-    let k: u64 = 0
-    if !first.is_empty() {
-        if sig.params.len() > 0 { let _ = fits(sig.params[0], first, mut binds) }
-        k = 1
-    }
+    let shift: u64 = if first.is_empty() { 0 } else { 1 }
+    if shift == 1 && sig.params.len() > 0 { let _ = fits(sig.params[0], first, mut binds) }
     // The arguments matter only when they decide a part of the result.
-    if args.open != NOWHERE && !is_whole(fill(sig.gives, binds)) {
-        let end = bracket_end(p.list, args.open)
-        let j = args.open + 1
-        while j + 1 < end && k < sig.params.len() {
-            if sig.params[k].contains("'") && !is_mark(p.token(j), '{') { let _ = fits(sig.params[k], p.value_of(index, mut known, j, false).ty, mut binds) }
-            j = p.next_part(j, end)
-            k += 1
+    if is_whole(fill(want, binds)) { return binds }
+    let starts = p.arguments(args)
+    for closures in [false, true] {
+        for n in 0..starts.len() {
+            let k = n + shift
+            if k >= sig.params.len() { break }
+            let i = starts[n]
+            if !sig.params[k].contains("'") || p.is_closure(i) != closures { continue }
+            if !closures {
+                let _ = fits(sig.params[k], settled(p.value_of(index, mut known, i, false)), mut binds)
+                continue
+            }
+            if skip != NOWHERE && i >= skip { break }
+            if !is_function(sig.params[k]) || is_whole(fill(want, binds)) { continue }
+            let gives = gives_of(sig.params[k])
+            let _ = fits(gives, p.closure_gives(index, mut known, i), mut binds)
         }
     }
-    let ty = fill(sig.gives, binds)
-    Value { ty: if ty == "_" { "" } else { ty }, next: args.next, fails: sig.fails }
+    binds
+}
+
+/// Whether a call whose failures are those of the closures it is given has only closures that can't fail.
+fn Page.never_fails(p: Page, sig: Signature, first: str, args: Args) -> bool {
+    let shift: u64 = if first.is_empty() { 0 } else { 1 }
+    let starts = p.arguments(args)
+    let some = false
+    for k in 0..sig.params.len() {
+        if !sig.params[k].starts_with("fn!") { continue }
+        if k < shift || k - shift >= starts.len() { return false }
+        let i = starts[k - shift]
+        if !p.is_closure(i) { return false }
+        some = true
+        let end = p.closure_end(i)
+        for j in i..end { if is_mark(p.list[j], '?') || p.word(j, "fail") { return false } }
+    }
+    some
+}
+
+fn Page.closure_end(p: Page, i: u64) -> u64 {
+    if is_mark(p.list[i], '{') { return bracket_end(p.list, i) }
+    let j = i
+    while j < p.list.len() {
+        let next = p.next_part(j, p.list.len())
+        // Up to the comma or the bracket that ends the argument.
+        let k = j
+        while k < next {
+            let t = p.list[k]
+            if k > i && (is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}')) { return k }
+            k = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(p.list, k) } else { k + 1 }
+        }
+        return if next == p.list.len() { next } else { next - 1 }
+    }
+    j
+}
+
+/// The type of what the closure at token `i` gives, or "".
+fn Page.closure_gives(p: Page, index: Index, mut known: Known, i: u64) -> str {
+    let end = p.closure_end(i)
+    let body = i + 1
+    if is_mark(p.list[i], '{') {
+        // `{ a, b => .. }`, `{ (a: T) -> R => .. }`, or a plain block.
+        let j = i + 1
+        while j + 1 < end && p.list[j].tok != .Fat {
+            let t = p.list[j]
+            if is_mark(t, '{') || is_mark(t, ';') { j = end; break }
+            if t.tok == .Arrow { return p.written_type(index, j + 1) }
+            j = if is_mark(t, '(') || is_mark(t, '[') { bracket_end(p.list, j) } else { j + 1 }
+        }
+        if j + 1 < end { body = j + 1 }
+        return p.block_type(index, mut known, body, end - 1)
+    }
+    if is_mark(p.list[i], '|') { body = p.bars_end(i) }
+    if p.token(body).tok == .Arrow { return p.written_type(index, body + 1) }
+    if is_mark(p.token(body), '{') && bracket_end(p.list, body) == end { return p.block_type(index, mut known, body + 1, end - 1) }
+    p.block_type(index, mut known, body, end)
+}
+
+/// The token after the bar that ends the parameters begun by the bar at token `i`.
+fn Page.bars_end(p: Page, i: u64) -> u64 {
+    let j = i + 1
+    while j < p.list.len() && !is_mark(p.list[j], '|') { j += 1 }
+    j + 1
+}
+
+/// The type of the closure parameter at token `id`, from the call that the closure at `open` is given to.
+fn Page.parameter_type(p: Page, index: Index, mut known: Known, open: u64, id: u64) -> str {
+    // Which parameter it is.
+    let n: u64 = 0
+    let angles: u64 = 0
+    let j = open + 1
+    if is_mark(p.list[open], '{') && is_mark(p.token(j), '(') { j += 1 }
+    while j < id {
+        let t = p.list[j]
+        if is_mark(t, '<') { angles += 1 }
+        if is_mark(t, '>') && angles > 0 { angles -= 1 }
+        if is_mark(t, ',') && angles == 0 { n += 1 }
+        j = if is_mark(t, '(') || is_mark(t, '[') { bracket_end(p.list, j) } else { j + 1 }
+    }
+    // The name of what is called: before the closure itself, or before the bracket it stands in.
+    if open == 0 { return "" }
+    let last = open - 1
+    if is_mark(p.list[last], '(') || is_mark(p.list[last], ',') || p.word(last, "move") {
+        loop {
+            let t = p.list[last]
+            if is_mark(t, '(') { break }
+            if is_mark(t, '{') || is_mark(t, '[') || last == 0 { return "" }
+            if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') { last = p.bracket_start(last) ?? { return "" } }
+            if last == 0 { return "" }
+            last -= 1
+        }
+        if last == 0 { return "" }
+        last -= 1
+    } else if is_mark(p.list[last], ')') {
+        last = p.bracket_start(last) ?? { return "" }
+        if last == 0 { return "" }
+        last -= 1
+    }
+    if is_mark(p.list[last], '>') {
+        last = p.angle_start(last) ?? { return "" }
+        if last == 0 { return "" }
+        last -= 1
+    }
+    if p.list[last].tok != .Name { return "" }
+    let found = p.callee(index, mut known, last) ?? { return "" }
+    let args = p.call_at(last, false)
+    let at = p.arguments(args).find_index { x => x == open || (x + 1 == open && p.word(x, "move")) } ?? { return "" }
+    let sig = signature_of(index, index.list[found.symbol])
+    let k = if found.bound { at + 1 } else { at }
+    if k >= sig.params.len() || !is_function(sig.params[k]) { return "" }
+    let takes = args_of(sig.params[k])
+    if n + 1 >= takes.len() { return "" }
+    let first = if found.bound { p.before_dot(index, mut known, last - 1) } else { "" }
+    let ty = fill(takes[n], p.bindings(index, mut known, sig, first, args, takes[n], open))
+    if ty == "_" { "" } else { ty }
 }
 
 /// The token after the next comma, or `end`.
 fn Page.next_part(p: Page, i: u64, end: u64) -> u64 {
-    let j = i
+    // The commas between a closure's bars don't count.
+    let j = if is_mark(p.token(i), '|') { p.bars_end(i) } else { i }
     while j < end {
         let t = p.list[j]
         if is_mark(t, ',') { return j + 1 }
@@ -439,6 +625,7 @@ fn Page.local_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
 fn Page.declared_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
     let start = p.roles[id].from
     if is_mark(p.token(id + 1), ':') { return p.written_type(index, id + 2) }
+    if p.roles[id].closure { return p.parameter_type(index, mut known, start, id) }
     if start == NOWHERE || start > id || start == 0 { return "" }
     let ty = ""
     if p.word(start - 1, "let") {

@@ -27,11 +27,12 @@ pub enum What {
     Hidden,
 }
 
-/// `from` is where the pattern that declares a local starts.
+/// `from` is where the pattern that declares a local starts. For a closure's parameter, `closure` is set
+/// and `from` is the brace or bar that opens the closure.
 ///
 /// `open` is also set on `qty` in `Line { qty }`, which names a field and a local at once.
 @derive(Copy, Eq, Show)
-pub struct Role { pub what: What, pub id: u64, pub open: u64, pub from: u64 }
+pub struct Role { pub what: What, pub id: u64, pub open: u64, pub from: u64, pub closure: bool }
 
 @derive(Copy, Eq)
 enum Shape { Block, Match, Literal, Fields, Variants, Payload, Operations, Layer, Group, List, Pattern }
@@ -137,7 +138,7 @@ fn starts_statement(r: Reader, i: u64, head: Ahead) -> bool {
 
 fn mark(mut r: Reader, i: u64, what: What, id: u64, open: u64) {
     if i < r.roles.len() {
-        r.roles[i] = Role { what, id, open, from: NOWHERE }
+        r.roles[i] = Role { what, id, open, from: NOWHERE, closure: false }
         r.set[i] = true
     }
 }
@@ -292,7 +293,7 @@ fn read_closure(mut r: Reader, i: u64, arrow: u64) {
         if typed && is_mark(t, '>') && angles > 0 { angles -= 1 }
         if is_mark(t, ',') && depth == since && angles == 0 { typed = false }
         if is_mark(t, ':') { typed = true; since = depth; angles = 0 }
-        if !typed && is_name(r, j) && !is_upper(t) && !is_mark(token_before(r, j, 1), '.') { declare(mut r, j) }
+        if !typed && is_name(r, j) && !is_upper(t) && !is_mark(token_before(r, j, 1), '.') { declare_parameter(mut r, j, i) }
         j += 1
     }
 }
@@ -313,7 +314,7 @@ fn read_bars(mut r: Reader, i: u64, f: u64) {
             if is_mark(t, '<') { angles += 1 }
             if is_mark(t, '>') && angles > 0 { angles -= 1 }
             if is_mark(t, ',') && angles == 0 { typed = false }
-            if !typed && is_name(r, j) && !one_of(r.src, t, "view") { declare(mut r, j) }
+            if !typed && is_name(r, j) && !one_of(r.src, t, "view") { declare_parameter(mut r, j, i) }
             j += 1
         }
         r.angle = std.num.max(r.angle, j)
@@ -404,6 +405,13 @@ fn is_pattern_brace(r: Reader, i: u64, head: Ahead) -> bool {
     if head != .Block { return true }
     let next = token_at(r, after_bracket(r, i))
     is_mark(next, '{') || is_mark(next, '|') || (next.tok == .Op && !next.fresh)
+}
+
+/// Declares the parameter at `i` of the closure that opens at `from`.
+fn declare_parameter(mut r: Reader, i: u64, from: u64) {
+    declare(mut r, i)
+    r.roles[i].from = from
+    r.roles[i].closure = true
 }
 
 fn push_frame(mut r: Reader, i: u64, shape: Shape, base: u64, owner: u64) {
@@ -622,7 +630,7 @@ fn read_name(mut r: Reader, i: u64, f: u64) {
 pub fn roles_of(src: str, list: Vec<Token>) -> Vec<Role> {
     let r = Reader { src: src.clone(), list: list.clone(), roles: [], set: [], frames: [], began: [], live: [], later: [], angle: 0, types: 0 }
     for _t in list {
-        r.roles.push(Role { what: .Other, id: NOWHERE, open: NOWHERE, from: NOWHERE })
+        r.roles.push(Role { what: .Other, id: NOWHERE, open: NOWHERE, from: NOWHERE, closure: false })
         r.set.push(false)
     }
     push_frame(mut r, 0, .Block, 0, NOWHERE)

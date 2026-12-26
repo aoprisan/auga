@@ -15,4 +15,4 @@ Language server in Blood that adds what `blood lsp` lacks. Read `README.md` for 
 
 1. Reindex on `workspace/didChangeWatchedFiles`.
 2. Bump the grammar `rev` when `anomalyco/tree-sitter-blood` updates.
-3. Types of closure parameters, from the signature of the function that takes the closure.
+3. Types known only through a trait: `T` in `I: std.Iter<T>`, from the `impl` lines that `read_sig` and `read_source` skip. Most of `kvisl` needs this.

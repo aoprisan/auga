@@ -22,8 +22,8 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 
 ## Limits
 
-- Types follow what is written: annotations, calls, fields, indexing, `?` and `??`, `for` loops, and the patterns in `let`, `match` and `is`. Where that isn't enough, nothing is offered. Parameters of a closure get nothing unless their type is written, nor does what a `.Err` holds after `try`.
-- Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above, so uses on a closure's parameter are missing. `.Some`-style variants without their enum's name are left out too.
+- Types follow what is written: annotations, calls, fields, indexing, `?` and `??`, `for` loops, the patterns in `let`, `match` and `is`, and closures given to a call. Where that isn't enough, nothing is offered. What a `.Err` holds after `try` gets nothing, nor does a type known only through a trait, such as `T` in `I: std.Iter<T>`.
+- Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above. `.Some`-style variants without their enum's name are left out too.
 - Rename works on locals and parameters only. It refuses with a reason when the new name is taken, when something outside the function may read a parameter's name (an attribute, or a derive on a service), or when the code can't be followed.
 - Unopened files are read once, at startup. Restart the server after changing branches.
 - Blood is pre-alpha. A new release can change the `.sig` format or the syntax `symbols.blood` reads.

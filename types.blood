@@ -1,5 +1,6 @@
 /// Types as text with full paths, such as `std.Vec<shop.cart.Line>`, read from declarations.
 ///
+/// A function is `fn<A, B, R>`, with what it gives last, or `fn!<A, B, R>` when it can fail.
 /// `_` stands for a part we don't know, and "" for a type of which we know nothing.
 namespace auga
 
@@ -97,13 +98,45 @@ const MAX_NESTING: u64 = 24
 /// The type at the reader's place, which moves past it.
 fn TypeReader.read(mut r: TypeReader, index: Index, depth: u64) -> str {
     while one_of(r.src, r.token(r.at), "view mut move") || r.sees('?') { r.at += 1 }
-    let ty = r.read_plain(index, depth)
-    // `T -> bool` is a function.
-    if r.token(r.at).tok != .Arrow || depth > MAX_NESTING { return ty }
-    r.at += 1
-    let _ = r.read(index, depth + 1)
-    "_"
+    if depth > MAX_NESTING { return r.read_plain(index, depth) }
+    // `T -> bool`, `(A, B) -> bool`, `|A, B| -> bool` and `fn(A, B) -> bool` are functions.
+    let start = r.at
+    let named = spells(r.src, r.token(start), "fn")
+    if named { r.at += 1 }
+    let params: Vec<str> = []
+    let t = r.token(r.at)
+    if is_mark(t, '(') {
+        let end = bracket_end(r.list, r.at)
+        if !named && r.token(end).tok != .Arrow { return r.read_plain(index, depth) }
+        params = r.read_list(index, ')', depth)
+        r.at = end
+    } else if is_mark(t, '|') {
+        params = r.read_list(index, '|', depth)
+    } else if t.tok == .Op && t.byte == '|' {
+        r.at += 1
+    } else {
+        let ty = r.read_plain(index, depth)
+        if r.token(r.at).tok != .Arrow { return ty }
+        params.push(ty)
+    }
+    let gives = "()"
+    if r.token(r.at).tok == .Arrow {
+        r.at += 1
+        gives = r.read(index, depth + 1)
+    }
+    if spells(r.src, r.token(r.at), "from") && is_mark(r.token(r.at + 1), '{') { r.at = bracket_end(r.list, r.at + 1) }
+    let fails = spells(r.src, r.token(r.at), "fails")
+    params.push(gives)
+    with_args(if fails { "fn!" } else { "fn" }, params)
 }
+
+/// What a function type gives.
+fn gives_of(ty: str) -> str {
+    let all = args_of(ty)
+    if all.is_empty() { "" } else { all[all.len() - 1].clone() }
+}
+
+fn is_function(ty: str) -> bool { ty.starts_with("fn<") || ty.starts_with("fn!<") }
 
 fn TypeReader.read_plain(mut r: TypeReader, index: Index, depth: u64) -> str {
     let start = r.at
@@ -128,19 +161,7 @@ fn TypeReader.read_plain(mut r: TypeReader, index: Index, depth: u64) -> str {
         out.push(")")
         return out
     }
-    if is_mark(t, '|') {
-        r.at += 1
-        while r.at < r.list.len() && !r.sees('|') { r.at += 1 }
-        r.at += 1
-        return "_"
-    }
-    if t.tok == .Op && t.byte == '|' { r.at += 1; return "_" }
     if t.tok != .Name { return "_" }
-    if spells(r.src, t, "fn") {
-        r.at += 1
-        if r.sees('(') { r.at = bracket_end(r.list, r.at) }
-        return "_"
-    }
     let path = r.word()
     r.at += 1
     while r.sees('.') && r.token(r.at + 1).tok == .Name {
@@ -247,11 +268,20 @@ fn signature_of(index: Index, s: Symbol) -> Signature {
     while r.at < r.list.len() {
         if spells(r.src, r.token(r.at), "fails") {
             r.at += 1
-            fails = if r.names.contains(r.word()) { .Maybe } else { .Yes }
+            fails = if r.names.contains(r.word()) || passes_on(r, params, r.at) { .Maybe } else { .Yes }
         }
         r.at += 1
     }
     Signature { names: r.names.clone(), params, gives, fails }
+}
+
+/// Whether the failure named at token `at` is that of a function among the parameters. Its name needs
+/// no declaration.
+fn passes_on(r: TypeReader, params: Vec<str>, at: u64) -> bool {
+    if r.token(at).tok != .Name || !params.any({ p => p.starts_with("fn!") }) { return false }
+    let name = r.word()
+    for i in 1..at - 1 { if spells(r.src, r.list[i], name) && spells(r.src, r.list[i - 1], "fails") { return true } }
+    false
 }
 
 /// The type of a constant.
