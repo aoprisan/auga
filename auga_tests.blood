@@ -124,6 +124,95 @@ test "call help counts arguments, and skips the receiver of a method call" {
     assert call("namespace shop.cart\nfn helper(|") is .None
 }
 
+/// The references of the name at `|`, each in `<>`; declarations as `<*..>`. Only this file's.
+fn marked(src: str) -> str {
+    let at = src.find("|") ?? 0
+    let text = "${src[0..at]}${src[at + 1..src.len()]}"
+    let index = sample()
+    read_source(text, "/p/here.blood", mut index)
+    let files: Map<str, str> = Map.new()
+    files.insert("/p/cart.blood", SHOP.clone())
+    files.insert("/p/here.blood", text.clone())
+    let out = ""
+    let done: u64 = 0
+    for f in references(index, files, "/p/here.blood", at) {
+        if f.path != "/p/here.blood" { continue }
+        out.push(text[done..f.from])
+        out.push(if f.declares { "<*" } else { "<" })
+        out.push(text[f.from..f.to])
+        out.push(">")
+        done = f.to
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+test "a character literal of any length is one token" {
+    let src = "f('\\u{41}', '\\'', '{', '\\x41', x)"
+    assert locate(src, src.len() - 1).open == [Open { byte: '(', at: 1, commas: 4 }]
+    assert tokens(src).len() == 12
+}
+
+test "references: a new let hides the old one only after its own statement" {
+    assert marked("fn f(|x: u64) -> u64 {\n    let x = x + 1\n    x\n}") == "fn f(<*x>: u64) -> u64 {\n    let x = <x> + 1\n    x\n}"
+    assert marked("fn f(x: u64) -> u64 {\n    let x = x\n        + 1\n    |x\n}") == "fn f(x: u64) -> u64 {\n    let <*x> = x\n        + 1\n    <x>\n}"
+    assert marked("fn f(|x: u64) -> u64 {\n    if x > 1 { let x: u64 = 9; g(x) }\n    x\n}") == "fn f(<*x>: u64) -> u64 {\n    if <x> > 1 { let x: u64 = 9; g(x) }\n    <x>\n}"
+}
+
+test "references: a tail expression after let starts a new statement" {
+    assert marked("fn f(a: u64) -> Option<u64> {\n    let |a = g(a)\n    .Some(a)\n}") == "fn f(a: u64) -> Option<u64> {\n    let <*a> = g(a)\n    .Some(<a>)\n}"
+    assert marked("fn f(a: P) -> P {\n    let |a = a\n        .up(a)\n    a\n}") == "fn f(a: P) -> P {\n    let <*a> = a\n        .up(a)\n    <a>\n}"
+}
+
+test "references: names in conditions, arms, loops and closures stay where they belong" {
+    assert marked("fn f(o: O, |v: u64) -> u64 {\n    if o is .Some(v) && v > 1 { v } else { v }\n}") == "fn f(o: O, <*v>: u64) -> u64 {\n    if o is .Some(v) && v > 1 { v } else { <v> }\n}"
+    assert marked("fn f(o: O) -> u64 {\n    if o is .Paid { at: v } { |v } else { 0 }\n}") == "fn f(o: O) -> u64 {\n    if o is .Paid { at: <*v> } { <v> } else { 0 }\n}"
+    assert marked("fn f(e: E) -> u64 { match e { .A(|v) | .B(v) if v > 0 => v, .C(v) => v } }") == "fn f(e: E) -> u64 { match e { .A(<*v>) | .B(<v>) if <v> > 0 => <v>, .C(v) => v } }"
+    assert marked("fn f(|x: X) {\n    for x in x { g(x) }\n    x\n}") == "fn f(<*x>: X) {\n    for x in <x> { g(x) }\n    <x>\n}"
+    assert marked("fn f(|x: X) { h(x.map { x => x + 1 }, x) }") == "fn f(<*x>: X) { h(<x>.map { x => x + 1 }, <x>) }"
+    assert marked("fn f(|x: X) -> X { [x + 1 for x in x if x > 2] }") == "fn f(<*x>: X) -> X { [x + 1 for x in <x> if x > 2] }"
+    assert marked("fn f() { loop (|i: u64 = 0) { if i > 3 { break }; continue(i + 1) } }") == "fn f() { loop (<*i>: u64 = 0) { if <i> > 3 { break }; continue(<i> + 1) } }"
+    assert marked("fn f(|e: u64) { g() catch { std.Bad { .. } => e, e => h(e) } }") == "fn f(<*e>: u64) { g() catch { std.Bad { .. } => <e>, e => h(e) } }"
+}
+
+test "references: names inside strings count, text and comments don't" {
+    assert marked(r#"fn f(|a: u64) -> str { "a $a $$a ${a + 1}" } // a"#) == r#"fn f(<*a>: u64) -> str { "a $<a> $$a ${<a> + 1}" } // a"#
+}
+
+test "references: labels are not locals, but a shorthand is both" {
+    let src = "namespace shop.cart\nfn f(|qty: u64) -> Line { g(Line { qty: 1 }, Line { qty }) }"
+    assert marked(src) == "namespace shop.cart\nfn f(<*qty>: u64) -> Line { g(Line { qty: 1 }, Line { <qty> }) }"
+    let field = "namespace shop.cart\nfn f(l: Line, m: M) -> Line {\n    let Line { qty, .. } = l\n    g(l.|qty, m.qty, Line { qty: 1 }, Line { qty })\n}"
+    assert marked(field) == "namespace shop.cart\nfn f(l: Line, m: M) -> Line {\n    let Line { <qty>, .. } = l\n    g(l.<qty>, m.qty, Line { <qty>: 1 }, Line { <qty> })\n}"
+}
+
+test "references: functions, methods, types and variants across namespaces" {
+    assert marked("namespace shop.cart\nfn f(l: Line) { l.|total(1); Line.total(l, 2); other.total(3) }") == "namespace shop.cart\nfn f(l: Line) { l.<total>(1); Line.<total>(l, 2); other.total(3) }"
+    assert marked("namespace a\nfn f(l: shop.cart.|Line) -> u64 needs { X } { g(shop.cart.Line.new(1), Line) }") == "namespace a\nfn f(l: shop.cart.<Line>) -> u64 needs { X } { g(shop.cart.<Line>.new(1), Line) }"
+    assert marked("namespace a\npub enum S { |On, Off }\nfn f(s: S) { g(S.On, T.On) }") == "namespace a\npub enum S { <*On>, Off }\nfn f(s: S) { g(S.<On>, T.On) }"
+    assert marked("namespace a\nfn |go(go: u64) -> u64 { go }\nfn f() { go(1) }") == "namespace a\nfn <*go>(go: u64) -> u64 { go }\nfn f() { <go>(1) }"
+    assert marked("namespace a\nfn f() { mystery.|total(1) }") == "namespace a\nfn f() { mystery.total(1) }"
+}
+
+test "references reach files that aren't open" {
+    let index = sample()
+    let files: Map<str, str> = Map.new()
+    files.insert("/p/cart.blood", SHOP.clone())
+    files.insert("/p/b.blood", "namespace b\nfn f() { shop.cart.Line.new(1) }")
+    let all = references(index, files, "/p/b.blood", 36)
+    assert [f.path.clone() for f in all] == ["/p/cart.blood", "/p/b.blood"]
+    assert all[0].declares && !all[1].declares
+}
+
+test "scopes survive brackets that don't match" {
+    for src in ["}}})", "fn f(", "fn f<", "let", "match x {", "{ (a", "[x for", r#""${"#, "is {", "loop (", "for", "impl<", "test \"", "a.", ".", "struct S {"] {
+        assert roles_of(src, tokens(src)).len() == tokens(src).len()
+        let files: Map<str, str> = Map.new()
+        files.insert("/p/a", src.clone())
+        for at in 0..src.len() + 1 { let _ = references(sample(), files, "/p/a", at) }
+    }
+}
+
 test "columns are UTF-16 units" {
     let src = "a\nă😀x"
     assert offset(src, 1, 0) == 2
@@ -131,6 +220,9 @@ test "columns are UTF-16 units" {
     assert offset(src, 1, 3) == 8
     assert offset(src, 1, 99) == src.len()
     assert offset(src, 9, 0) == src.len()
+    let start = Spot { at: 0, line: 0, column: 0 }
+    assert spot_at(src, start, 8) == Spot { at: 8, line: 1, column: 3 }
+    assert spot_at(src, spot_at(src, start, 4), 9) == Spot { at: 9, line: 1, column: 4 }
 }
 
 test "paths come out of file URIs" {
@@ -148,7 +240,7 @@ test "project load reads the pinned toolchain, own source and named packages onl
         std.sys.write_text("/p/package.blood", "Package {\n name: \"shop\"\n toolchain: \"1.2.3\"\n deps: [Dep { name: \"csv\" }]\n}")?
         std.sys.write_text("/p/cart.blood", SHOP)?
         std.sys.write_text("/p/.blood/hidden.blood", "namespace hidden\npub fn no() {}")?
-        let all = load("/p")
+        let all = load("/p").index
         assert lookup(all, "std.text.trim").is_some()
         assert lookup(all, "csv.parse").is_some()
         assert lookup(all, "pdf.open").is_none()
@@ -163,7 +255,7 @@ test "an unreadable file is reported and the rest is still indexed" {
         std.sys.Fs.make_dir_all("/p")?
         std.sys.Fs.write("/p/bad.blood", [255u8, 254u8])?
         std.sys.write_text("/p/cart.blood", SHOP)?
-        assert lookup(load("/p"), "shop.cart.Line").is_some()
+        assert lookup(load("/p").index, "shop.cart.Line").is_some()
         assert std.sys.Stdio.Capture.stderr_text()? == "auga: skipped /p/bad.blood: not UTF-8\n"
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
@@ -179,16 +271,20 @@ fn frame(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }
 
 test "a whole session over stdio" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/b c.blood", "namespace b\n\nfn go() { a.twice(2) }")?
         let input = frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///p\"}}")
         input.push(frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\",\"text\":\"namespace a\\npub fn twice(n: u64) -> u64 { twi }\"}}}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":1,\"character\":34}}}"))
+        input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":1,\"character\":8},\"context\":{\"includeDeclaration\":false}}}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"textDocument/hover\"}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
         std.sys.Stdio.Capture.feed_text(input)
         assert serve()? == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("completionProvider")
+        assert out.contains("completionProvider") && out.contains("referencesProvider")
+        assert out.contains("\"id\":4,\"result\":[{\"uri\":\"file:///p/b%20c.blood\",\"range\":{\"start\":{\"line\":2,\"character\":12},\"end\":{\"line\":2,\"character\":17}}}]")
         assert out.contains("fn twice(n: u64) -> u64")
         assert out.contains("\"id\":\"x\"") && out.contains("-32601")
     }

@@ -23,8 +23,52 @@ fn at_triple(src: str, i: u64, end: u64) -> bool {
     i + 2 < end && src.byte(i) == QUOTE && src.byte(i + 1) == QUOTE && src.byte(i + 2) == QUOTE
 }
 
+@derive(Copy, Eq, Show)
+pub enum Tok { Name, Number, Text, Fat, Arrow, Op, Mark }
+
+/// One token of code. `Text` stands for either end of a string, so `"$a"` is `Text Name Text` and
+/// `"${a}"` is `Text ( a ) Text`. `Fat` is `=>`, `Op` any other operator of two characters.
+@derive(Copy, Eq, Show)
+pub struct Token { pub tok: Tok, pub byte: u8, pub from: u64, pub to: u64, pub fresh: bool }
+
+/// Collects tokens, and marks the first one on each line as `fresh`.
+struct Sink { list: Vec<Token>, fresh: bool }
+
+fn Sink.add(mut s: Sink, tok: Tok, byte: u8, from: u64, to: u64) {
+    s.list.push(Token { tok, byte, from, to, fresh: s.fresh })
+    s.fresh = false
+}
+
+/// Every token in `src`.
+pub fn tokens(src: str) -> Vec<Token> {
+    let sink = Sink { list: [], fresh: true }
+    let _ = walk(src, src.len(), mut sink)
+    move sink.list
+}
+
 /// Reads `src` up to `end`, skipping comments and text but following `${..}` back into code.
 pub fn locate(src: str, end: u64) -> Cursor {
+    let sink = Sink { list: [], fresh: true }
+    walk(src, end, mut sink)
+}
+
+/// Where the character literal that opens at `i` ends.
+fn char_end(src: str, i: u64, stop: u64) -> u64 {
+    let j = i + (if i + 1 < stop && src.byte(i + 1) == '\\' { 3 } else { 2 })
+    while j < stop && src.byte(j) != '\'' && src.byte(j) != '\n' { j += 1 }
+    if j < stop && src.byte(j) == '\'' { j + 1 } else { i + 1 }
+}
+
+fn is_pair(a: u8, b: u8) -> bool {
+    if b == '=' { return a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' }
+    a == b && (a == '&' || a == '|' || a == '?' || a == '.')
+}
+
+fn is_letter(b: u8) -> bool { b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn walk(src: str, end: u64, mut out: Sink) -> Cursor {
     let stop = std.num.min(end, src.len())
     let open: Vec<Open> = []
     // Each entry is the text we will return to when its `${` closes: true for a `"""` block.
@@ -42,12 +86,25 @@ pub fn locate(src: str, end: u64) -> Cursor {
                 resume.push(block)
                 holes.push(open.len())
                 open.push(Open { byte: '{', at: i + 1, commas: 0 })
+                out.add(.Mark, '(', i + 1, i + 2)
                 text = false
                 i += 2
                 continue
             }
-            if block && at_triple(src, i, stop) { text = false; i += 3; continue }
-            if !block && (b == QUOTE || b == '\n') { text = false }
+            if b == '$' && i + 1 < stop && is_letter(src.byte(i + 1)) {
+                let from = i + 1
+                i = from
+                while i < stop && (is_letter(src.byte(i)) || is_digit(src.byte(i))) { i += 1 }
+                out.add(.Name, src.byte(from), from, i)
+                out.add(.Text, QUOTE, i, i)
+                continue
+            }
+            if block && at_triple(src, i, stop) { text = false; out.add(.Text, QUOTE, i, i + 3); i += 3; continue }
+            if !block && (b == QUOTE || b == '\n') {
+                text = false
+                out.add(.Text, QUOTE, i, i + 1)
+                if b == '\n' { out.fresh = true }
+            }
             i += 1
             continue
         }
@@ -64,6 +121,7 @@ pub fn locate(src: str, end: u64) -> Cursor {
                 let close = "\""
                 for _h in 0..hashes { close.push("#") }
                 let found = src.find_from(close, q + 1) ?? stop
+                out.add(.Text, QUOTE, i, std.num.min(found + close.len(), stop))
                 if found + close.len() > stop { return Cursor { place: .Text, open } }
                 i = found + close.len()
                 continue
@@ -72,13 +130,35 @@ pub fn locate(src: str, end: u64) -> Cursor {
         if b == QUOTE {
             block = at_triple(src, i, stop)
             text = true
+            out.add(.Text, QUOTE, i, i + 1)
             i += if block { 3 } else { 1 }
             continue
         }
         if b == '\'' {
-            i += if i + 1 < stop && src.byte(i + 1) == '\\' { 4 } else { 3 }
+            let to = char_end(src, i, stop)
+            out.add(.Number, b, i, to)
+            i = to
             continue
         }
+        if is_ident(b) {
+            let from = i
+            while i < stop && is_ident(src.byte(i)) { i += 1 }
+            out.add(if is_digit(b) { .Number } else { .Name }, b, from, i)
+            continue
+        }
+        if b == '\n' { out.fresh = true }
+        let hole = holes.len() > 0 && open.len() == holes[holes.len() - 1] + 1
+        if i + 1 < stop && is_pair(b, src.byte(i + 1)) {
+            out.add(.Op, b, i, i + 2)
+            i += 2
+            continue
+        }
+        if i + 1 < stop && src.byte(i + 1) == '>' && (b == '=' || b == '-') {
+            out.add(if b == '=' { .Fat } else { .Arrow }, b, i, i + 2)
+            i += 2
+            continue
+        }
+        if !is_space(b) { out.add(.Mark, if hole && b == '}' { ')' } else { b }, i, i + 1) }
         if b == '(' || b == '[' || b == '{' {
             open.push(Open { byte: b, at: i, commas: 0 })
         } else if b == ')' || b == ']' || b == '}' {
@@ -115,6 +195,28 @@ pub fn offset(src: str, line: u64, column: u64) -> u64 {
         i += width
     }
     std.num.min(i, src.len())
+}
+
+/// A byte offset with its LSP position.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub at: u64, pub line: u64, pub column: u64 }
+
+/// The position of byte `at`, counting on from an earlier `from`. The opposite of `offset`.
+pub fn spot_at(src: str, from: Spot, at: u64) -> Spot {
+    let i = from.at
+    let line = from.line
+    let column = from.column
+    while i < at && i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            column = 0
+        } else if b < 128 || b >= 192 {
+            column += if b >= 240 { 2 } else { 1 }
+        }
+        i += 1
+    }
+    Spot { at: i, line, column }
 }
 
 /// The dotted path that ends at `end`, such as `std.text.jo`.

@@ -11,7 +11,7 @@ repository = "https://github.com/aoprisan/auga"
 name = "Blood"
 languages = ["Blood"]
 
-# Ours, written in Blood: completion and call help.
+# Ours, written in Blood: completion, call help and find references.
 [language_servers.auga]
 name = "Auga"
 languages = ["Blood"]

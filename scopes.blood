@@ -1,0 +1,594 @@
+/// Says what each name in a file is: a local and where it was declared, a field, or neither.
+///
+/// One pass over the tokens with a stack of open brackets, so nesting can't exhaust the stack.
+/// Scoping follows the compiler: a `let` name starts after its statement, an `is` name lasts for the
+/// condition and the block it guards, and a match arm's names last for that arm.
+namespace auga
+
+pub const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum What {
+    /// Not a name we follow: a keyword, or a namespace line.
+    Other,
+    /// Declares the local `id`, which is the index of its own token.
+    Local,
+    /// Uses the local `id`.
+    Use,
+    /// Not a local: the start of a path, or a name after a dot.
+    Free,
+    /// `qty` in `Line { qty: 1 }`; `open` is the brace.
+    Label,
+    /// Declares a field, a variant or a service operation; `open` is the last token of its owner's name.
+    Field,
+    Variant,
+    Operation,
+    /// Declared where we can't name its owner, such as an operation in a layer.
+    Hidden,
+}
+
+/// `open` is also set on `qty` in `Line { qty }`, which names a field and a local at once.
+@derive(Copy, Eq, Show)
+pub struct Role { pub what: What, pub id: u64, pub open: u64 }
+
+@derive(Copy, Eq)
+enum Shape { Block, Match, Literal, Fields, Variants, Payload, Operations, Layer, Group, List, Pattern }
+
+/// The pattern being read directly inside a bracket.
+@derive(Copy, Eq)
+enum Mode { Plain, Let, For, Arm, Is }
+
+/// What the next `{` directly inside a bracket will open.
+@derive(Copy, Eq)
+enum Ahead { Nothing, Block, Match, Row, Signature, Struct, Enum, Service, Layer }
+
+@derive(Copy)
+struct Frame {
+    shape: Shape,
+    start: u64,
+    owner: u64,
+    /// How many locals were live when the bracket opened, and when its current statement began.
+    base: u64,
+    live: u64,
+    mode: Mode,
+    /// How many locals were live when the current pattern began.
+    before: u64,
+    head: Ahead,
+    head_base: u64,
+    head_owner: u64,
+}
+
+/// A name that is declared but not visible yet; `body` ones wait for the block of a `for` or `loop`.
+@derive(Copy)
+struct Later { frame: u64, id: u64, body: bool }
+
+struct Reader {
+    src: str,
+    list: Vec<Token>,
+    roles: Vec<Role>,
+    set: Vec<bool>,
+    frames: Vec<Frame>,
+    live: Vec<u64>,
+    later: Vec<Later>,
+    /// The `>` of the type arguments being read, whose commas separate nothing else.
+    angle: u64,
+}
+
+/// Words that never name anything. The others that Blood uses can also be names, so they are
+/// recognised by what follows them.
+const RESERVED: str = "_ break const continue defer else enum errdefer false fn for if is let loop match move mut namespace priv provide return self struct test true try while requires ensures"
+
+fn token_at(r: Reader, i: u64) -> Token {
+    if i < r.list.len() { r.list[i] } else { Token { tok: .Mark, byte: 0, from: 0, to: 0, fresh: true } }
+}
+
+/// The token `back` places before `i`.
+fn token_before(r: Reader, i: u64, back: u64) -> Token { if i >= back { token_at(r, i - back) } else { token_at(r, NOWHERE) } }
+
+fn is_mark(t: Token, byte: u8) -> bool { t.tok == .Mark && t.byte == byte }
+
+fn spells(src: str, t: Token, word: str) -> bool {
+    t.tok == .Name && t.to - t.from == word.len() && src.matches_at(t.from, word)
+}
+
+fn is_word(r: Reader, i: u64, word: str) -> bool { i < r.list.len() && spells(r.src, r.list[i], word) }
+
+fn one_of(src: str, t: Token, words: str) -> bool {
+    if t.tok != .Name { return false }
+    let word = src[t.from..t.to].clone()
+    for w in words.split(" ") { if w == word { return true } }
+    false
+}
+
+fn is_upper(t: Token) -> bool { t.tok == .Name && t.byte >= 'A' && t.byte <= 'Z' }
+
+fn is_name(r: Reader, i: u64) -> bool {
+    let t = token_at(r, i)
+    t.tok == .Name && !one_of(r.src, t, RESERVED)
+}
+
+/// Whether `t` can end an expression.
+fn ends_value(src: str, t: Token) -> bool {
+    if t.tok == .Name { return !one_of(src, t, RESERVED) || one_of(src, t, "_ break continue false return self true") }
+    t.tok == .Number || t.tok == .Text || is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') || is_mark(t, '?') || is_mark(t, '>')
+}
+
+/// Whether the token `i`, first on its line, starts a new statement.
+fn starts_statement(r: Reader, i: u64, head: Ahead) -> bool {
+    let t = token_at(r, i)
+    if !ends_value(r.src, token_before(r, i, 1)) { return false }
+    if head == .Nothing {
+        if one_of(r.src, t, "else is") || (is_word(r, i, "catch") && is_mark(token_at(r, i + 1), '{')) { return false }
+    } else {
+        // A signature goes on over several lines; other headers always end in a block.
+        if head == .Block || head == .Match || head == .Row { return false }
+        if one_of(r.src, t, "needs fails requires ensures where from") || is_mark(t, '{') { return false }
+    }
+    if is_mark(t, '.') { return is_upper(token_at(r, i + 1)) || is_mark(token_at(r, i + 1), '{') }
+    if t.tok == .Mark { return t.byte == '-' || t.byte == '!' || t.byte == '(' || t.byte == '[' || t.byte == '{' || t.byte == '@' || t.byte == '&' }
+    t.tok == .Name || t.tok == .Number || t.tok == .Text
+}
+
+fn mark(mut r: Reader, i: u64, what: What, id: u64, open: u64) {
+    if i < r.roles.len() {
+        r.roles[i] = Role { what, id, open }
+        r.set[i] = true
+    }
+}
+
+fn same_word(r: Reader, a: u64, b: u64) -> bool {
+    let x = token_at(r, a)
+    let y = token_at(r, b)
+    x.to - x.from == y.to - y.from && r.src[x.from..x.to] == r.src[y.from..y.to]
+}
+
+/// The innermost visible local spelled like token `i`, looking no further back than `floor`.
+fn find_local(r: Reader, i: u64, floor: u64) -> Option<u64> {
+    let k = r.live.len()
+    while k > floor {
+        k -= 1
+        if same_word(r, r.live[k], i) { return .Some(r.live[k]) }
+    }
+    .None
+}
+
+fn end_statement(mut r: Reader, f: u64) {
+    let frame = r.frames[f]
+    r.live.truncate(frame.live)
+    let kept: Vec<Later> = []
+    for l in r.later {
+        if l.frame != f { kept.push(l) } else if !l.body { r.live.push(l.id) }
+    }
+    r.later = move kept
+    let mode = if frame.shape == .Match { Mode.Arm } else { Mode.Plain }
+    r.frames[f] = Frame { live: r.live.len(), before: r.live.len(), mode, head: .Nothing, ..frame }
+}
+
+fn set_mode(mut r: Reader, f: u64, mode: Mode) {
+    r.frames[f] = Frame { mode, before: r.live.len(), ..r.frames[f] }
+}
+
+fn set_head(mut r: Reader, f: u64, head: Ahead, owner: u64) {
+    r.frames[f] = Frame { head, head_base: r.live.len(), head_owner: owner, ..r.frames[f] }
+}
+
+/// The token after the bracket that opens at `i`. Counts every kind of bracket alike.
+fn after_bracket(r: Reader, i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < r.list.len() {
+        let t = r.list[j]
+        if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { depth += 1 }
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') {
+            if depth <= 1 { return j + 1 }
+            depth -= 1
+        }
+        j += 1
+    }
+    j
+}
+
+/// Declares `T` and `K` in `<T, K: std.Ord>`, and gives the token after the `>`.
+fn read_generics(mut r: Reader, i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < r.list.len() {
+        let t = r.list[j]
+        if is_mark(t, '(') || is_mark(t, '{') || is_mark(t, '[') { j = after_bracket(r, j); continue }
+        if is_mark(t, '<') { depth += 1 }
+        if is_mark(t, '>') {
+            if depth <= 1 { return j + 1 }
+            depth -= 1
+        }
+        let last = token_before(r, j, 1)
+        if depth == 1 && t.tok == .Name && (is_mark(last, '<') || is_mark(last, ',')) {
+            declare(mut r, j)
+        }
+        j += 1
+    }
+    j
+}
+
+/// Declares the parameters in the brackets that open at `i`. Those of a `loop` wait for its block.
+fn read_params(mut r: Reader, i: u64, f: u64, wait: bool) {
+    let end = after_bracket(r, i)
+    let j = i + 1
+    while j < end {
+        let t = r.list[j]
+        if is_mark(t, '(') || is_mark(t, '{') || is_mark(t, '[') { j = after_bracket(r, j); continue }
+        let last = token_before(r, j, 1)
+        let next = token_at(r, j + 1)
+        let first = is_mark(last, '(') || is_mark(last, ',') || one_of(r.src, last, "mut move view")
+        if first && is_name(r, j) && (is_mark(next, ':') || (wait && is_mark(next, '='))) {
+            mark(mut r, j, .Local, j, NOWHERE)
+            if wait { r.later.push(Later { frame: f, id: j, body: true }) } else { r.live.push(j) }
+        }
+        j += 1
+    }
+}
+
+/// The `=>` that ends the parameters of the closure whose brace is at `i`, if it is one.
+fn closure_arrow(r: Reader, i: u64) -> Option<u64> {
+    let j = i + 1
+    while j < r.list.len() {
+        let t = r.list[j]
+        if t.tok == .Fat { return .Some(j) }
+        let last = r.list[j - 1]
+        if t.fresh && j > i + 1 && ends_value(r.src, last) { return .None }
+        let fine = match t.tok {
+            .Name => is_name(r, j) || one_of(r.src, t, "_ mut move")
+            .Arrow => true
+            .Mark => t.byte == ',' || t.byte == ':' || t.byte == '.' || t.byte == '<' || t.byte == '>' || t.byte == '(' || t.byte == ')' || t.byte == '[' || t.byte == ']'
+            _ => false
+        }
+        if !fine { return .None }
+        j += 1
+    }
+    .None
+}
+
+fn read_closure(mut r: Reader, i: u64, arrow: u64) {
+    let j = i + 1
+    let angles: u64 = 0
+    // Inside a type, and how many brackets deep it began.
+    let typed = false
+    let depth: u64 = 0
+    let since: u64 = 0
+    while j < arrow && (r.list[j].tok != .Arrow || typed) {
+        let t = r.list[j]
+        if is_mark(t, '(') || is_mark(t, '[') { depth += 1 }
+        if is_mark(t, ')') || is_mark(t, ']') {
+            if depth > 0 { depth -= 1 }
+            if depth < since { typed = false }
+        }
+        if typed && is_mark(t, '<') { angles += 1 }
+        if typed && is_mark(t, '>') && angles > 0 { angles -= 1 }
+        if is_mark(t, ',') && depth == since && angles == 0 { typed = false }
+        if is_mark(t, ':') { typed = true; since = depth; angles = 0 }
+        if !typed && is_name(r, j) && !is_upper(t) && !is_mark(token_before(r, j, 1), '.') { declare(mut r, j) }
+        j += 1
+    }
+}
+
+fn declare(mut r: Reader, i: u64) {
+    mark(mut r, i, .Local, i, NOWHERE)
+    r.live.push(i)
+}
+
+/// Opens a `[`. The names in `[x.id for x in xs]` are used before they are declared.
+fn open_list(mut r: Reader, i: u64) {
+    let base = r.live.len()
+    let end = after_bracket(r, i)
+    let j = i + 1
+    while j < end && !is_word(r, j, "for") {
+        let t = r.list[j]
+        j = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { after_bracket(r, j) } else { j + 1 }
+    }
+    if j >= end { push_frame(mut r, i, .Group, base, NOWHERE); return }
+    while j < end && !is_word(r, j, "in") {
+        if is_name(r, j) && !is_upper(r.list[j]) && !is_mark(token_before(r, j, 1), '.') { declare(mut r, j) }
+        j += 1
+    }
+    push_frame(mut r, i, .List, base, NOWHERE)
+}
+
+/// What a list is made from can't see its names, but the condition after it can.
+fn hide_list_names(mut r: Reader, f: u64) {
+    let base = r.frames[f].base
+    for k in base..r.live.len() { r.later.push(Later { frame: f, id: r.live[k], body: true }) }
+    r.live.truncate(base)
+}
+
+fn show_later(mut r: Reader, f: u64) {
+    let kept: Vec<Later> = []
+    for l in r.later {
+        if l.frame == f && l.body { r.live.push(l.id) } else { kept.push(l) }
+    }
+    r.later = move kept
+}
+
+/// The `>` that closes the `<` at `i`, if that begins type arguments and isn't a comparison.
+fn angle_end(r: Reader, i: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let j = i
+    while j < r.list.len() {
+        let t = r.list[j]
+        if t.tok != .Name && t.tok != .Number && t.tok != .Arrow && t.tok != .Mark { return .None }
+        if is_mark(t, '{') || is_mark(t, '}') || is_mark(t, '=') { return .None }
+        if is_mark(t, '<') { depth += 1 }
+        if is_mark(t, '>') {
+            if depth <= 1 {
+                let next = token_at(r, j + 1)
+                return if is_mark(next, '(') || is_mark(next, '.') || is_mark(next, '{') { .Some(j) } else { .None }
+            }
+            depth -= 1
+        }
+        j += 1
+    }
+    .None
+}
+
+/// Whether the `{` at `i` belongs to the pattern after `is`, as in `x is .Paid { at } {`, and doesn't
+/// open the block that the condition guards.
+fn is_pattern_brace(r: Reader, i: u64, head: Ahead) -> bool {
+    if head != .Block { return true }
+    let next = token_at(r, after_bracket(r, i))
+    is_mark(next, '{') || is_mark(next, '|') || (next.tok == .Op && !next.fresh)
+}
+
+fn push_frame(mut r: Reader, i: u64, shape: Shape, base: u64, owner: u64) {
+    let live = r.live.len()
+    let mode = if shape == .Match { Mode.Arm } else { Mode.Plain }
+    r.frames.push(Frame { shape, start: i, owner, base, live, mode, before: live, head: .Nothing, head_base: live, head_owner: NOWHERE })
+}
+
+fn open_brace(mut r: Reader, i: u64, f: u64) {
+    let frame = r.frames[f]
+    let last = token_before(r, i, 1)
+    if frame.shape == .Pattern || frame.mode == .Let || frame.mode == .Arm || frame.mode == .For || (frame.mode == .Is && is_pattern_brace(r, i, frame.head)) {
+        push_frame(mut r, i, .Pattern, r.live.len(), NOWHERE)
+        return
+    }
+    if frame.mode == .Is { set_mode(mut r, f, .Plain) }
+    if one_of(r.src, last, "needs fails from") && frame.head != .Nothing {
+        push_frame(mut r, i, .Group, r.live.len(), NOWHERE)
+        return
+    }
+    if frame.head != .Nothing && !one_of(r.src, last, "ensures try") {
+        let shape = match frame.head {
+            .Match => Shape.Match
+            .Row => Shape.Group
+            .Struct => Shape.Fields
+            .Enum => Shape.Variants
+            .Service => Shape.Operations
+            .Layer => Shape.Layer
+            _ => Shape.Block
+        }
+        r.frames[f] = Frame { head: .Nothing, ..r.frames[f] }
+        show_later(mut r, f)
+        push_frame(mut r, i, shape, frame.head_base, frame.head_owner)
+        return
+    }
+    if frame.shape == .Variants {
+        push_frame(mut r, i, .Payload, r.live.len(), NOWHERE)
+        return
+    }
+    let base = r.live.len()
+    if closure_arrow(r, i) is .Some(arrow) {
+        read_closure(mut r, i, arrow)
+        push_frame(mut r, i, .Block, base, NOWHERE)
+        return
+    }
+    let literal = is_mark(last, '.') || is_mark(last, '>') || is_upper(last)
+    push_frame(mut r, i, if literal { .Literal } else { .Block }, base, NOWHERE)
+}
+
+fn close_bracket(mut r: Reader) {
+    if r.frames.len() <= 1 { return }
+    let frame = r.frames.pop() ?? { return }
+    let f = r.frames.len()
+    let kept: Vec<Later> = []
+    for l in r.later { if l.frame < f { kept.push(l) } }
+    r.later = move kept
+    // Names bound inside brackets, as in `if (x is .Some(v))`, outlive them; a block's don't.
+    if frame.shape != .Pattern && frame.shape != .Group { r.live.truncate(frame.base) }
+}
+
+/// The last token of the dotted name that starts at `i`.
+fn name_end(r: Reader, i: u64) -> u64 {
+    let j = i
+    while is_mark(token_at(r, j + 1), '.') && token_at(r, j + 2).tok == .Name { j += 2 }
+    j
+}
+
+/// Reads the generics and parameters after a declared name that ends at `i`.
+fn read_signature(mut r: Reader, i: u64, f: u64) {
+    let j = i + 1
+    if is_mark(token_at(r, j), '<') { j = read_generics(mut r, j) }
+    if is_mark(token_at(r, j), '(') { read_params(mut r, j, f, false) }
+}
+
+/// Settles a declared name before its parameters go live: one of them may be spelled the same.
+fn keep_name(mut r: Reader, from: u64, to: u64) {
+    for i in from..to + 1 {
+        if r.list[i].tok == .Name && !r.set[i] { mark(mut r, i, .Free, NOWHERE, NOWHERE) }
+    }
+}
+
+/// Handles the word at `i` if it is a keyword there.
+fn read_keyword(mut r: Reader, i: u64, f: u64) -> bool {
+    let frame = r.frames[f]
+    let next = token_at(r, i + 1)
+    let t = token_at(r, i)
+    let names = next.tok == .Name && !next.fresh
+    if is_word(r, i, "let") { set_mode(mut r, f, .Let); return true }
+    if is_word(r, i, "is") { set_mode(mut r, f, .Is); return true }
+    if is_word(r, i, "for") {
+        if frame.head != .Layer {
+            set_head(mut r, f, .Block, NOWHERE)
+            set_mode(mut r, f, .For)
+        }
+        return true
+    }
+    if is_word(r, i, "in") && frame.mode == .For {
+        set_mode(mut r, f, .Plain)
+        if frame.shape == .List { hide_list_names(mut r, f) }
+        return true
+    }
+    if is_word(r, i, "if") && frame.shape == .List { show_later(mut r, f) }
+    if is_word(r, i, "if") && frame.mode == .Arm { set_mode(mut r, f, .Plain); return true }
+    if is_word(r, i, "if") || is_word(r, i, "while") { set_head(mut r, f, .Block, NOWHERE); return true }
+    if is_word(r, i, "match") { set_head(mut r, f, .Match, NOWHERE); return true }
+    if is_word(r, i, "catch") && is_mark(next, '{') && ends_value(r.src, token_before(r, i, 1)) {
+        set_head(mut r, f, .Match, NOWHERE)
+        return true
+    }
+    if is_word(r, i, "provide") { set_head(mut r, f, .Row, NOWHERE); return true }
+    if is_word(r, i, "loop") {
+        set_head(mut r, f, .Block, NOWHERE)
+        if is_mark(next, '(') { read_params(mut r, i + 1, f, true) }
+        return true
+    }
+    if is_word(r, i, "test") {
+        set_head(mut r, f, .Signature, NOWHERE)
+        let j = i + 1
+        while token_at(r, j).tok == .Text { j += 1 }
+        if is_mark(token_at(r, j), '(') { read_params(mut r, j, f, false) }
+        return true
+    }
+    if is_word(r, i, "namespace") {
+        let j = i + 1
+        while j < r.list.len() && !r.list[j].fresh && r.list[j].tok == .Name || is_mark(token_at(r, j), '.') {
+            mark(mut r, j, .Other, NOWHERE, NOWHERE)
+            j += 1
+        }
+        return true
+    }
+    if is_word(r, i, "fn") {
+        if !names { return true }
+        set_head(mut r, f, .Signature, NOWHERE)
+        if frame.shape == .Operations { mark(mut r, i + 1, .Operation, NOWHERE, frame.owner) }
+        if frame.shape == .Layer { mark(mut r, i + 1, .Hidden, NOWHERE, NOWHERE) }
+        let end = name_end(r, i + 1)
+        keep_name(mut r, i + 1, end)
+        read_signature(mut r, end, f)
+        return true
+    }
+    let head = if is_word(r, i, "struct") { Ahead.Struct } else if is_word(r, i, "enum") { Ahead.Enum } else if one_of(r.src, t, "service trait") { Ahead.Service } else if one_of(r.src, t, "layer impl bundle") { Ahead.Layer } else { Ahead.Nothing }
+    if head != .Nothing && (names || (is_word(r, i, "impl") && is_mark(next, '<'))) {
+        if !names {
+            set_head(mut r, f, head, NOWHERE)
+            let _ = read_generics(mut r, i + 1)
+            return true
+        }
+        let end = name_end(r, i + 1)
+        set_head(mut r, f, head, end)
+        keep_name(mut r, i + 1, end)
+        // The types in `impl std.Iter<u64>` are uses.
+        if !is_word(r, i, "impl") { read_signature(mut r, end, f) }
+        return true
+    }
+    if one_of(r.src, t, RESERVED) { return true }
+    // Two words in a row: the first is a keyword, such as `pub`, `assert` or `view`.
+    names && !one_of(r.src, next, "is else catch in for if needs fails from where default requires ensures")
+}
+
+fn bind(mut r: Reader, i: u64, f: u64, open: u64) {
+    // The pattern may be nested in brackets; the outermost one knows what kind it is.
+    let top = f
+    while top > 0 && r.frames[top].shape == .Pattern { top -= 1 }
+    let owner = r.frames[top]
+    if owner.mode == .Let || owner.mode == .For {
+        mark(mut r, i, .Local, i, open)
+        r.later.push(Later { frame: top, id: i, body: owner.mode == .For })
+        return
+    }
+    // `.A(v) | .B(v)` declares one `v`.
+    if find_local(r, i, owner.before) is .Some(id) {
+        mark(mut r, i, .Use, id, open)
+        return
+    }
+    mark(mut r, i, .Local, i, open)
+    r.live.push(i)
+}
+
+fn read_name(mut r: Reader, i: u64, f: u64) {
+    let frame = r.frames[f]
+    let last = token_before(r, i, 1)
+    let next = token_at(r, i + 1)
+    if is_mark(last, '.') { mark(mut r, i, .Free, NOWHERE, NOWHERE); return }
+    if read_keyword(mut r, i, f) {
+        if !r.set[i] { mark(mut r, i, .Other, NOWHERE, NOWHERE) }
+        return
+    }
+    let first = is_mark(last, '{') || is_mark(last, ',')
+    let ends = is_mark(next, ',') || is_mark(next, '}')
+    if frame.shape == .Pattern || frame.mode != .Plain {
+        let braces = frame.shape == .Pattern && is_mark(token_at(r, frame.start), '{')
+        if braces && is_mark(next, ':') { mark(mut r, i, .Label, NOWHERE, frame.start); return }
+        if is_upper(r.list[i]) || (is_mark(next, '.') && !next.fresh) || is_mark(next, '(') { mark(mut r, i, .Free, NOWHERE, NOWHERE); return }
+        bind(mut r, i, f, if braces && !is_mark(last, ':') { frame.start } else { NOWHERE })
+        return
+    }
+    if frame.shape == .Fields && is_mark(next, ':') && !is_mark(last, ':') { mark(mut r, i, .Field, NOWHERE, frame.owner); return }
+    if frame.shape == .Variants && (first || token_at(r, i).fresh) { mark(mut r, i, .Variant, NOWHERE, frame.owner); return }
+    if frame.shape == .Payload && is_mark(next, ':') { mark(mut r, i, .Hidden, NOWHERE, NOWHERE); return }
+    if frame.shape == .Literal && is_mark(next, ':') { mark(mut r, i, .Label, NOWHERE, frame.start); return }
+    if frame.shape == .Group && is_mark(next, ':') && (first || is_mark(last, '(')) { mark(mut r, i, .Hidden, NOWHERE, NOWHERE); return }
+    let open = if frame.shape == .Literal && first && ends { frame.start } else { NOWHERE }
+    match find_local(r, i, 0) {
+        .Some(id) => mark(mut r, i, .Use, id, open)
+        .None => mark(mut r, i, .Free, NOWHERE, open)
+    }
+}
+
+/// The role of every token in `list`, which must come from `src`. Brackets and such are `Other`.
+pub fn roles_of(src: str, list: Vec<Token>) -> Vec<Role> {
+    let r = Reader { src: src.clone(), list: list.clone(), roles: [], set: [], frames: [], live: [], later: [], angle: 0 }
+    for _t in list {
+        r.roles.push(Role { what: .Other, id: NOWHERE, open: NOWHERE })
+        r.set.push(false)
+    }
+    push_frame(mut r, 0, .Block, 0, NOWHERE)
+    for i in 0..list.len() {
+        let t = list[i]
+        let f = r.frames.len() - 1
+        let frame = r.frames[f]
+        let sequence = frame.shape != .Pattern && frame.shape != .Group && frame.shape != .Literal && frame.shape != .Payload && frame.shape != .List
+        if sequence && frame.mode != .Arm && t.fresh && starts_statement(r, i, frame.head) { end_statement(mut r, f) }
+        if t.tok == .Name {
+            if !r.set[i] { read_name(mut r, i, f) }
+            continue
+        }
+        if t.tok == .Fat {
+            if frame.mode != .Plain { set_mode(mut r, f, .Plain) }
+            continue
+        }
+        if t.tok == .Op {
+            if frame.mode == .Is { set_mode(mut r, f, .Plain) }
+            continue
+        }
+        if t.tok != .Mark { continue }
+        if t.byte == '(' || t.byte == '[' {
+            let inside = frame.shape == .Pattern || frame.mode != .Plain
+            if inside || t.byte == '(' {
+                push_frame(mut r, i, if inside { .Pattern } else { .Group }, r.live.len(), NOWHERE)
+            } else {
+                open_list(mut r, i)
+            }
+        } else if t.byte == '{' {
+            open_brace(mut r, i, f)
+        } else if t.byte == ')' || t.byte == ']' || t.byte == '}' {
+            close_bracket(mut r)
+        } else if t.byte == ';' || (t.byte == ',' && frame.shape == .Match && i >= r.angle) {
+            if sequence { end_statement(mut r, f) }
+        } else if t.byte == '<' && i >= r.angle {
+            r.angle = angle_end(r, i) ?? r.angle
+        } else if frame.mode == .Let && (t.byte == '=' || t.byte == ':') {
+            set_mode(mut r, f, .Plain)
+        } else if frame.mode == .Is && t.byte != '.' && t.byte != '|' && t.byte != '-' {
+            set_mode(mut r, f, .Plain)
+        }
+    }
+    move r.roles
+}

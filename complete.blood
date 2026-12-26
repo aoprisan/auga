@@ -139,32 +139,37 @@ fn local_type(index: Vec<Symbol>, space: str, src: str, end: u64, name: str) -> 
     while i > from {
         i -= 1
         if !src.matches_at(i, name) || (i > 0 && (is_ident(src.byte(i - 1)) || src.byte(i - 1) == DOT)) { continue }
-        let j = i + name.len()
-        if j >= end || is_ident(src.byte(j)) { continue }
-        while j < end && src.byte(j) == ' ' { j += 1 }
-        if j + 1 >= end { continue }
-        if src.byte(j) == ':' { return type_at(src, j + 1) }
-        if src.byte(j) != '=' || src.byte(j + 1) == '=' { continue }
-        let word = word_before(src, i)
-        if word != "let" { continue }
-        j += 1
-        while j < end && src.byte(j) == ' ' { j += 1 }
-        if j >= end { return "" }
-        if src.byte(j) == QUOTE { return "str" }
-        if src.byte(j) == '[' { return "Vec" }
-        let value = path_after(src, j)
-        let k = j + value.len()
-        if k < end && src.byte(k) == '<' { k = (src.find_from(">", k) ?? { return "" }) + 1 }
-        while k < end && src.byte(k) == ' ' { k += 1 }
-        if k < end && src.byte(k) == '{' { return value }
-        if k < end && src.byte(k) == '(' {
-            let at = callee(index, space, src, j, value) ?? { return "" }
-            let made = return_type(index[at.symbol].sig)
-            return full_type(index, parent_of(index[at.symbol].path), made)
-        }
-        return ""
+        if declared_type(index, space, src, i, name.len(), end) is .Some(found) { return found }
     }
     ""
+}
+
+/// The type in the declaration whose name is at `i`, "" when it isn't evident, or `None` when
+/// this isn't a declaration. Reads no further than `end`.
+fn declared_type(index: Vec<Symbol>, space: str, src: str, i: u64, len: u64, end: u64) -> Option<str> {
+    let j = i + len
+    if j >= end || is_ident(src.byte(j)) { return .None }
+    while j < end && src.byte(j) == ' ' { j += 1 }
+    if j + 1 >= end { return .None }
+    if src.byte(j) == ':' { return .Some(type_at(src, j + 1)) }
+    if src.byte(j) != '=' || src.byte(j + 1) == '=' { return .None }
+    if word_before(src, i) != "let" { return .None }
+    j += 1
+    while j < end && src.byte(j) == ' ' { j += 1 }
+    if j >= end { return .Some("") }
+    if src.byte(j) == QUOTE { return .Some("str") }
+    if src.byte(j) == '[' { return .Some("Vec") }
+    let value = path_after(src, j)
+    let k = j + value.len()
+    if k < end && src.byte(k) == '<' { k = (src.find_from(">", k) ?? { return .Some("") }) + 1 }
+    while k < end && src.byte(k) == ' ' { k += 1 }
+    if k < end && src.byte(k) == '{' { return .Some(value) }
+    if k < end && src.byte(k) == '(' {
+        let at = callee(index, space, src, j, value) ?? { return .Some("") }
+        let made = return_type(index[at.symbol].sig)
+        return .Some(full_type(index, parent_of(index[at.symbol].path), made))
+    }
+    .Some("")
 }
 
 /// `name` as a full path when the index knows it, so it still resolves outside its own module.
@@ -177,7 +182,12 @@ fn full_type(index: Vec<Symbol>, space: str, name: str) -> str {
 /// The type of a receiver such as `req` or `req.header`, or "".
 fn receiver_type(index: Vec<Symbol>, space: str, src: str, end: u64, path: str) -> str {
     let parts = path.split(".")
-    let found = local_type(index, space, src, end, parts[0])
+    through(index, space, local_type(index, space, src, end, parts[0]), parts)
+}
+
+/// The type reached from a value of type `first` through the fields after `parts[0]`, or "".
+fn through(index: Vec<Symbol>, space: str, first: str, parts: Vec<str>) -> str {
+    let found = first.clone()
     for i in 1..parts.len() {
         if found.is_empty() { return "" }
         let at = resolve(index, space, found) ?? { return "" }

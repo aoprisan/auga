@@ -1,13 +1,17 @@
 /// The language server: JSON-RPC messages in, replies out, no I/O.
 namespace auga
 
+/// What was read from disk: every known declaration, and the text of the project's own files by path.
+pub struct Project { pub index: Vec<Symbol>, pub files: Map<str, str> }
+
 pub struct State {
     pub index: Vec<Symbol>,
+    pub files: Map<str, str>,
     pub docs: Map<str, str>,
     pub stopping: bool,
 }
 
-pub fn State.new() -> State { State { index: [], docs: Map.new(), stopping: false } }
+pub fn State.new() -> State { State { index: [], files: Map.new(), docs: Map.new(), stopping: false } }
 
 const INVALID_REQUEST: i64 = -32600
 const NOT_FOUND: i64 = -32601
@@ -58,7 +62,7 @@ fn refuse(id: std.json.Value, code: i64, message: str) -> str {
 
 fn abilities() -> std.json.Value {
     std.json.Value.parse("""
-{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"completionProvider":{"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","]}},"serverInfo":{"name":"auga","version":"0.1.0"}}
+{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"completionProvider":{"triggerCharacters":["."]},"referencesProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]}},"serverInfo":{"name":"auga","version":"0.1.0"}}
 """) catch { std.json.Bad { .. } => .Null }
 }
 
@@ -132,23 +136,71 @@ fn signature_help(state: State, params: std.json.Value) -> std.json.Value {
     std.json.ObjectBuilder.finish(move o)
 }
 
+fn uri_of(state: State, path: str) -> str {
+    for uri in state.docs.keys_view() { if path_of(uri) == path { return uri.clone() } }
+    let out = "file://"
+    std.enc.push_percent(mut out, path, .Path)
+    out
+}
+
+fn spot(p: Spot) -> std.json.Value {
+    let o = std.json.object()
+    o.push("line", number(p.line))
+    o.push("character", number(p.column))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+fn find_references(state: State, params: std.json.Value) -> std.json.Value {
+    let path = path_of(str_at(params, "textDocument.uri"))
+    let src = state.files.get_cloned(path) ?? { return .Null }
+    let cursor = offset(src, u64_at(params, "position.line"), u64_at(params, "position.character"))
+    let whole = at(params, "context.includeDeclaration").as_bool() ?? true
+    let items: Vec<std.json.Value> = []
+    let file = ""
+    let uri = ""
+    let text = ""
+    let here = Spot { at: 0, line: 0, column: 0 }
+    for found in references(state.index, state.files, path, cursor) {
+        if found.declares && !whole { continue }
+        if found.path != file {
+            file = found.path.clone()
+            uri = uri_of(state, file)
+            text = state.files.get_cloned(file) ?? ""
+            here = Spot { at: 0, line: 0, column: 0 }
+        }
+        let from = spot_at(text, here, found.from)
+        here = spot_at(text, from, found.to)
+        let range = std.json.object()
+        range.push("start", spot(from))
+        range.push("end", spot(here))
+        let o = std.json.object()
+        o.push("uri", std.json.Value.Str { value: uri.clone() })
+        o.push("range", std.json.ObjectBuilder.finish(move range))
+        items.push(std.json.ObjectBuilder.finish(move o))
+    }
+    list(move items)
+}
+
 /// Replaces what the index knows about one file with what the editor shows.
 fn refresh(mut state: State, uri: str, src: str) {
     let path = path_of(uri)
     state.index.retain { s => s.origin != path }
     read_source(src, path, mut state.index)
+    if !path.is_empty() { state.files.insert(path, src.clone()) }
     state.docs.insert(uri.clone(), src.clone())
 }
 
 /// Handles one message. `load` reads the project when the editor says where it is.
-pub fn handle(mut state: State, body: str, load: (str) -> Vec<Symbol>) -> Option<str> {
+pub fn handle(mut state: State, body: str, load: (str) -> Project) -> Option<str> {
     let message = std.json.Value.parse(body) catch { std.json.Bad { .. } => { return .Some(refuse(.Null, -32700, "not JSON")) } }
     let id = at(message, "id")
     let method = str_at(message, "method")
     let params = at(message, "params")
     if method == "initialize" {
         let root = path_of(str_at(params, "rootUri"))
-        state.index = load(root)
+        let project = load(root)
+        state.index = move project.index
+        state.files = move project.files
         return .Some(reply(id, abilities()))
     }
     if method == "textDocument/didOpen" {
@@ -172,6 +224,7 @@ pub fn handle(mut state: State, body: str, load: (str) -> Vec<Symbol>) -> Option
     if state.stopping { return .Some(refuse(id, INVALID_REQUEST, "shutting down")) }
     if method == "textDocument/completion" { return .Some(reply(id, completion(state, params))) }
     if method == "textDocument/signatureHelp" { return .Some(reply(id, signature_help(state, params))) }
+    if method == "textDocument/references" { return .Some(reply(id, find_references(state, params))) }
     if method == "shutdown" {
         state.stopping = true
         return .Some(reply(id, .Null))

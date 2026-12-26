@@ -1,0 +1,162 @@
+/// Find references: gives every name a key that says what it means, then compares keys.
+///
+/// A name whose meaning isn't evident, such as a method on a value of unknown type, has no key and is
+/// left out.
+namespace auga
+
+/// A place in a file, in bytes.
+@derive(Eq, Show)
+pub struct Found { pub path: str, pub from: u64, pub to: u64, pub declares: bool }
+
+struct Page { src: str, space: str, list: Vec<Token>, roles: Vec<Role> }
+
+fn Page.new(src: str) -> Page {
+    let list = tokens(src)
+    let roles = roles_of(src, list)
+    Page { src: src.clone(), space: namespace_of(src), list, roles }
+}
+
+fn Page.text(p: Page, i: u64) -> str { p.src[p.list[i].from..p.list[i].to].clone() }
+
+fn Page.is_dot(p: Page, i: u64) -> bool { p.list[i].tok == .Mark && p.list[i].byte == DOT }
+
+/// The first token of the path that `i` belongs to, or `None` after `f().` or a leading dot.
+fn Page.path_start(p: Page, i: u64) -> Option<u64> {
+    let j = i
+    while j >= 1 && p.is_dot(j - 1) {
+        let upper = p.list[j].byte >= 'A' && p.list[j].byte <= 'Z'
+        // A dot that starts a line and has a variant after it, as in `.Some(x)`, is a new expression.
+        if j < 2 || p.list[j - 2].tok != .Name || (p.list[j - 1].fresh && upper) { return .None }
+        j -= 2
+    }
+    .Some(j)
+}
+
+/// The words from token `from` to token `to`, joined with dots.
+fn Page.path(p: Page, from: u64, to: u64) -> str {
+    let out = p.text(from)
+    let j = from + 2
+    while j <= to {
+        out.push(".")
+        out.push(p.text(j))
+        j += 2
+    }
+    out
+}
+
+fn is_local(r: Role) -> bool { r.what == .Local || r.what == .Use }
+
+/// The type of the value that tokens `from` to `to` name, whose first token is a local, or "".
+fn Page.type_of(p: Page, index: Vec<Symbol>, from: u64, to: u64) -> str {
+    let id = p.roles[from].id
+    let name = p.list[id]
+    let first = declared_type(index, p.space, p.src, name.from, name.to - name.from, p.list[from].from) ?? ""
+    through(index, p.space, first, p.path(from, to).split("."))
+}
+
+/// The key of field `name` in the struct that the brace at token `open` builds or takes apart.
+fn Page.field_key(p: Page, index: Vec<Symbol>, open: u64, name: str) -> str {
+    if open == 0 || open >= p.list.len() || p.list[open - 1].tok != .Name { return "" }
+    let from = p.path_start(open - 1) ?? { return "" }
+    if is_local(p.roles[from]) { return "" }
+    let at = resolve(index, p.space, p.path(from, open - 1)) ?? { return "" }
+    if index[at].kind != .Struct { return "" }
+    "${index[at].path}#$name"
+}
+
+/// The key of a name inside the item whose name ends at token `owner`.
+fn Page.member_key(p: Page, owner: u64, name: str, mark: str) -> str {
+    if owner >= p.list.len() { return "" }
+    let from = p.path_start(owner) ?? { return "" }
+    "${join_path(p.space, p.path(from, owner))}$mark$name"
+}
+
+/// The key of a path that isn't a local, or of a field or method reached through one.
+fn Page.path_key(p: Page, index: Vec<Symbol>, i: u64) -> str {
+    let from = p.path_start(i) ?? { return "" }
+    let name = p.text(i)
+    if from < i && is_local(p.roles[from]) {
+        let kind = p.type_of(index, from, i - 2)
+        if kind.is_empty() { return "" }
+        let owner = resolve(index, p.space, kind)
+        if owner is .Some(at) {
+            for f in fields_of(index[at].sig, true) {
+                if f.0 == name && index[at].kind == .Struct { return "${index[at].path}#$name" }
+            }
+        }
+        let home = method_home(index, p.space, kind)
+        if home.is_empty() { return "" }
+        let at = lookup(index, join_path(home, name)) ?? { return "" }
+        return index[at].path.clone()
+    }
+    if p.roles[from].what != .Free { return "" }
+    if resolve(index, p.space, p.path(from, i)) is .Some(at) { return index[at].path.clone() }
+    if from == i { return "" }
+    let at = resolve(index, p.space, p.path(from, i - 2)) ?? { return "" }
+    if index[at].kind != .Enum || !variants_of(index[at].sig).contains(name) { return "" }
+    "${index[at].path}#$name"
+}
+
+/// What token `i` means. `Line { qty }` means two things, the local first.
+fn Page.keys(p: Page, index: Vec<Symbol>, i: u64) -> Vec<str> {
+    let role = p.roles[i]
+    let name = p.text(i)
+    let main = match role.what {
+        .Local => "local ${role.id}"
+        .Use => "local ${role.id}"
+        .Free => p.path_key(index, i)
+        .Label => p.field_key(index, role.open, name)
+        .Field => p.member_key(role.open, name, "#")
+        .Variant => p.member_key(role.open, name, "#")
+        .Operation => p.member_key(role.open, name, ".")
+        .Hidden => ""
+        .Other => ""
+    }
+    let out: Vec<str> = []
+    if !main.is_empty() { out.push(move main) }
+    if role.what != .Label && role.what != .Field && role.what != .Variant && role.what != .Operation && role.open != NOWHERE {
+        let field = p.field_key(index, role.open, name)
+        if !field.is_empty() { out.push(move field) }
+    }
+    out
+}
+
+/// Whether token `i` declares what `key` stands for. `let Line { qty } = l` declares a local, not a field.
+fn Page.declares(p: Page, i: u64, key: str) -> bool {
+    let what = p.roles[i].what
+    if what == .Local { return key.starts_with("local ") }
+    if what == .Field || what == .Variant || what == .Operation { return true }
+    if what != .Free || (i + 1 < p.list.len() && p.is_dot(i + 1)) { return false }
+    let from = p.path_start(i) ?? { return false }
+    if from == 0 { return false }
+    let before = p.list[from - 1]
+    before.tok == .Name && !p.list[from].fresh && kind_of(p.src[before.from..before.to].clone()) is .Some(_)
+}
+
+/// Everything that means the same as the name at byte `at` of `files[path]`, in file order.
+pub fn references(index: Vec<Symbol>, files: Map<str, str>, path: str, at: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let here = Page.new(files.get_cloned(path) ?? { return out })
+    let i = here.list.find_index { t => t.tok == .Name && t.from <= at && at <= t.to } ?? { return out }
+    let wanted = here.keys(index, i)
+    if wanted.is_empty() { return out }
+    let key = wanted[0].clone()
+    let name = here.text(i)
+    if key.starts_with("local ") {
+        collect_uses(here, index, path, name, key, mut out)
+        return out
+    }
+    for other in files.keys_view() {
+        let src = files.get_cloned(other) ?? { continue }
+        if src.contains(name) { collect_uses(Page.new(src), index, other, name, key, mut out) }
+    }
+    out
+}
+
+fn collect_uses(p: Page, index: Vec<Symbol>, path: str, name: str, key: str, mut out: Vec<Found>) {
+    for i in 0..p.list.len() {
+        let t = p.list[i]
+        if !spells(p.src, t, name) || !p.keys(index, i).contains(key) { continue }
+        out.push(Found { path: path.clone(), from: t.from, to: t.to, declares: p.declares(i, key) })
+    }
+}

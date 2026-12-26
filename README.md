@@ -1,11 +1,11 @@
 # auga
 
-Completion and call help for [Blood](https://blood-lang.org), written in Blood, plus a Zed extension that runs it beside the compiler's own `blood lsp`. (*Auga* is Old Norse for "eye".)
+Completion, call help and find references for [Blood](https://blood-lang.org), written in Blood, plus a Zed extension that runs it beside the compiler's own `blood lsp`. (*Auga* is Old Norse for "eye".)
 
 | Server | Gives you |
 |---|---|
 | `blood lsp` (official) | Errors, hover, go to definition, symbols, folding |
-| `auga` (this repo) | Completion and call help |
+| `auga` (this repo) | Completion, call help, find references |
 
 ## Install
 
@@ -23,6 +23,7 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 ## Limits
 
 - Types come from what the source says: `x: T`, `let x = T.new()`, `let x = T { .. }`. There is no inference, so call chains (`f().`) and closure parameters get nothing.
+- Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above, so uses after a call chain are missing. `.Some`-style variants without their enum's name are left out too.
 - Unopened files are read once, at startup. Restart the server after changing branches.
 - Blood is pre-alpha. A new release can change the `.sig` format or the syntax `symbols.blood` reads.
 
@@ -30,9 +31,11 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 
 | File | Job |
 |---|---|
-| `scan.blood` | Is the cursor in code, text or a comment, and inside which brackets |
+| `scan.blood` | Tokens; is the cursor in code, text or a comment, and inside which brackets |
 | `symbols.blood` | Reads declarations from `.sig` files and source |
 | `complete.blood` | Completion and call help; no I/O |
+| `scopes.blood` | Which declaration each local belongs to; no I/O |
+| `references.blood` | Find references; no I/O |
 | `project.blood` | Finds the toolchain and the project's files |
 | `server.blood` | LSP messages; no I/O |
 | `main.blood` | stdin and stdout |
