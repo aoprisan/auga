@@ -1,0 +1,571 @@
+/// Types of expressions and locals, worked out from the source and the symbol index.
+///
+/// This follows what is written: calls, fields, indexing, `?` and `??`, and patterns. It never guesses,
+/// so a value whose type isn't evident has the type "".
+namespace auga
+
+/// The type of an expression, the token after it, and whether it can still fail.
+struct Value { ty: str, next: u64, fails: Failing }
+
+/// Types found so far, by the token that declares the local, and how deep the search is.
+struct Known { types: Map<u64, str>, depth: u64 }
+
+fn Known.new() -> Known { Known { types: Map.new(), depth: 0 } }
+
+fn plain_value(ty: str, next: u64) -> Value { Value { ty: ty.clone(), next, fails: .No } }
+
+/// What `?` or `??` leaves: a call's failure goes first, then an `Option` or a `Result`.
+fn unwrapped(v: Value) -> str {
+    let head = head_of(v.ty)
+    let wrapper = head == "std.Option" || head == "std.Result"
+    match v.fails {
+        .Yes => v.ty.clone()
+        .Maybe => if wrapper { "" } else { v.ty.clone() }
+        .No => if wrapper { arg_of(v.ty, 0) } else { "" }
+    }
+}
+
+/// What a `for` loop over `ty` gives.
+fn element_of(ty: str) -> str {
+    let head = head_of(ty)
+    if head == "std.Range" { return "u64" }
+    if head == "[" || head == "std.Vec" { arg_of(ty, 0) } else { "" }
+}
+
+fn Page.token(p: Page, i: u64) -> Token { token_in(p.list, i) }
+
+fn Page.word(p: Page, i: u64, w: str) -> bool { i < p.list.len() && spells(p.src, p.list[i], w) }
+
+fn Page.any_word(p: Page, i: u64, words: str) -> bool { i < p.list.len() && one_of(p.src, p.list[i], words) }
+
+/// Whether token `i` is `byte` on the same line as the token before it.
+fn Page.follows(p: Page, i: u64, byte: u8) -> bool { is_mark(p.token(i), byte) && !p.token(i).fresh }
+
+/// The type written at token `i`.
+fn Page.written_type(p: Page, index: Index, i: u64) -> str {
+    let r = TypeReader { src: p.src.clone(), list: p.list.clone(), space: p.space.clone(), names: [], at: i }
+    let ty = r.read(index, 0)
+    if ty == "_" { "" } else { ty }
+}
+
+/// The type of the whole expression at token `i`. In a `header` a brace opens the block that follows.
+fn Page.value_of(p: Page, index: Index, mut known: Known, i: u64, header: bool) -> Value {
+    let a = p.operand(index, mut known, i, header)
+    loop {
+        let t = p.token(a.next)
+        if a.next >= p.list.len() || a.next <= i { return a }
+        if t.tok == .Op {
+            if t.byte == '?' { return plain_value(unwrapped(a), a.next + 1) }
+            if t.byte == '.' {
+                let from = a.next + (if p.follows(a.next + 1, '=') { 2 } else { 1 })
+                let b = p.operand(index, mut known, from, header)
+                let of = if has_type(a.ty) { a.ty.clone() } else { b.ty.clone() }
+                return plain_value(if of == "u64" { "std.Range" } else { "" }, b.next)
+            }
+            return if t.byte == '+' || t.byte == '-' || t.byte == '*' || t.byte == '/' || t.byte == '%' { a } else { p.truth(a.next + 1, i) }
+        }
+        if p.word(a.next, "is") { return p.truth(a.next + 1, i) }
+        if p.word(a.next, "catch") && is_mark(p.token(a.next + 1), '{') {
+            a = plain_value(a.ty, bracket_end(p.list, a.next + 1))
+            continue
+        }
+        if t.tok != .Mark || (t.fresh && t.byte == '-') { return a }
+        if t.byte == '<' || t.byte == '>' {
+            // Two in a row shift; one compares.
+            if !is_mark(p.token(a.next + 1), t.byte) { return p.truth(a.next + 1, i) }
+            let b = p.operand(index, mut known, a.next + 2, header)
+            a = plain_value(a.ty, b.next)
+            continue
+        }
+        if t.byte != '+' && t.byte != '-' && t.byte != '*' && t.byte != '/' && t.byte != '%' && t.byte != '&' && t.byte != '|' && t.byte != '^' { return a }
+        let b = p.operand(index, mut known, a.next + 1, header)
+        a = plain_value(if has_type(a.ty) { a.ty } else { b.ty }, b.next)
+    }
+}
+
+/// A comparison is a `bool`, unless a `??` further on makes that unsure.
+fn Page.truth(p: Page, i: u64, start: u64) -> Value {
+    let j = i
+    while j < p.list.len() {
+        let t = p.list[j]
+        if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { j = bracket_end(p.list, j); continue }
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') || is_mark(t, ',') || is_mark(t, ';') || t.tok == .Fat { break }
+        if t.tok == .Op && t.byte == '?' { return plain_value("", std.num.max(j, start + 1)) }
+        if t.fresh && t.tok != .Op && ends_value(p.src, p.list[j - 1]) { break }
+        j += 1
+    }
+    plain_value("bool", j)
+}
+
+/// One operand with everything after it that binds tighter than an operator.
+fn Page.operand(p: Page, index: Index, mut known: Known, i: u64, header: bool) -> Value {
+    if known.depth > 40 { return plain_value("", i) }
+    known.depth += 1
+    let out = p.operand_at(index, mut known, i, header)
+    known.depth -= 1
+    out
+}
+
+fn Page.operand_at(p: Page, index: Index, mut known: Known, i: u64, header: bool) -> Value {
+    if p.any_word(i, "move mut view") { return p.operand(index, mut known, i + 1, header) }
+    if p.word(i, "try") {
+        if is_mark(p.token(i + 1), '{') { return plain_value("", i) }
+        let v = p.operand(index, mut known, i + 1, header)
+        if v.fails != .Yes || v.ty.is_empty() { return plain_value("", v.next) }
+        return plain_value("std.Result<${v.ty}, _>", v.next)
+    }
+    if is_mark(p.token(i), '!') {
+        let v = p.operand(index, mut known, i + 1, header)
+        return plain_value("bool", v.next)
+    }
+    if is_mark(p.token(i), '-') { return p.operand(index, mut known, i + 1, header) }
+    if p.word(i, "if") && !header { return p.branches(index, mut known, i) }
+    p.chain(index, mut known, i, NOWHERE, header)
+}
+
+/// `if c { a } else { b }`, when a branch is a single expression whose type is known.
+fn Page.branches(p: Page, index: Index, mut known: Known, i: u64) -> Value {
+    let found = ""
+    let at = i
+    loop {
+        let j = at
+        while j < p.list.len() && !is_mark(p.list[j], '{') {
+            j = if is_mark(p.list[j], '(') || is_mark(p.list[j], '[') { bracket_end(p.list, j) } else { j + 1 }
+        }
+        let end = bracket_end(p.list, j)
+        // `if x is .Paid { at } && at > 2 {`: the first brace belongs to the pattern.
+        while !p.token(end).fresh && (is_mark(p.token(end), '{') || p.token(end).tok == .Op) {
+            j = end + 1
+            while j < p.list.len() && !is_mark(p.list[end], '{') && !is_mark(p.list[j], '{') {
+                j = if is_mark(p.list[j], '(') || is_mark(p.list[j], '[') { bracket_end(p.list, j) } else { j + 1 }
+            }
+            if is_mark(p.list[end], '{') { j = end }
+            end = bracket_end(p.list, j)
+        }
+        let v = p.value_of(index, mut known, j + 1, false)
+        if !is_whole(found) && v.next + 1 == end && v.fails == .No && has_type(v.ty) { found = v.ty.clone() }
+        if !p.word(end, "else") { return plain_value(found, end) }
+        at = end + 1
+        if at >= p.list.len() { return plain_value("", at) }
+    }
+}
+
+/// The value at `i` and the calls, fields and indexes after it, up to token `stop`.
+fn Page.chain(p: Page, index: Index, mut known: Known, i: u64, stop: u64, header: bool) -> Value {
+    let v = p.primary(index, mut known, i, stop, header)
+    loop {
+        let j = v.next
+        if j >= stop || j >= p.list.len() || j <= i { return v }
+        let t = p.list[j]
+        if is_mark(t, '?') {
+            v = plain_value(unwrapped(v), j + 1)
+            continue
+        }
+        if p.follows(j, '[') {
+            let end = bracket_end(p.list, j)
+            v = plain_value(if p.holds_range(j, end) { if v.ty == "str" { "str" } else if element_of(v.ty).is_empty() { "" } else { "[${element_of(v.ty)}]" } } else { element_of(v.ty) }, end)
+            continue
+        }
+        if !p.is_dot(j) { return v }
+        let n = p.token(j + 1)
+        if n.tok == .Number {
+            v = plain_value(if head_of(v.ty) == "(" { arg_of(v.ty, std.num.parse_u64(p.text(j + 1)) ?? NOWHERE) } else { "" }, j + 2)
+            continue
+        }
+        if n.tok != .Name || (t.fresh && is_upper(n)) { return v }
+        v = p.member(index, mut known, v.ty, j + 1, header)
+    }
+}
+
+fn Page.holds_range(p: Page, open: u64, end: u64) -> bool {
+    let j = open + 1
+    while j < end {
+        let t = p.list[j]
+        if t.tok == .Op && t.byte == '.' { return true }
+        j = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(p.list, j) } else { j + 1 }
+    }
+    false
+}
+
+/// The field or method named at token `i`, of a value of type `ty`.
+fn Page.member(p: Page, index: Index, mut known: Known, ty: str, i: u64, header: bool) -> Value {
+    let name = p.text(i)
+    let args = p.call_at(i, header)
+    if !args.is_call {
+        for f in struct_fields(index, ty) { if f.0 == name { return plain_value(f.1, i + 1) } }
+        return plain_value("", i + 1)
+    }
+    if name == "clone" && has_type(ty) {
+        // A copy of a borrowed slice is a slice too, but a `Vec` in some places; leave it out.
+        return plain_value(if head_of(ty) == "[" { "" } else { ty }, args.next)
+    }
+    let at = method_of(index, ty, name) ?? { return plain_value("", args.next) }
+    p.call(index, mut known, index.list[at], ty, args)
+}
+
+/// The brackets after a function's name: type arguments, arguments, and the token after the call.
+@derive(Copy)
+struct Args { is_call: bool, angle: u64, open: u64, next: u64 }
+
+fn Page.call_at(p: Page, i: u64, header: bool) -> Args {
+    let j = i + 1
+    let angle = NOWHERE
+    if p.follows(j, '<') {
+        if angle_end(p.list, j) is .Some(end) {
+            angle = j
+            j = end + 1
+        }
+    }
+    let open = NOWHERE
+    if p.follows(j, '(') {
+        open = j
+        j = bracket_end(p.list, j)
+    }
+    let block = !header && p.follows(j, '{')
+    if block { j = bracket_end(p.list, j) }
+    Args { is_call: open != NOWHERE || block, angle, open, next: if open != NOWHERE || block || angle != NOWHERE { j } else { i + 1 } }
+}
+
+/// The result of calling `s`, whose first argument is of type `first` if it came before a dot.
+fn Page.call(p: Page, index: Index, mut known: Known, s: Symbol, first: str, args: Args) -> Value {
+    let sig = signature_of(index, s)
+    let binds: Map<str, str> = Map.new()
+    if args.angle != NOWHERE {
+        let r = TypeReader { src: p.src.clone(), list: p.list.clone(), space: p.space.clone(), names: [], at: args.angle }
+        let given = r.read_list(index, '>', 0)
+        for k in 0..given.len() { if k < sig.names.len() { binds.insert(sig.names[k].clone(), given[k].clone()) } }
+    }
+    let k: u64 = 0
+    if !first.is_empty() {
+        if sig.params.len() > 0 { let _ = fits(sig.params[0], first, mut binds) }
+        k = 1
+    }
+    // The arguments matter only when they decide a part of the result.
+    if args.open != NOWHERE && !is_whole(fill(sig.gives, binds)) {
+        let end = bracket_end(p.list, args.open)
+        let j = args.open + 1
+        while j + 1 < end && k < sig.params.len() {
+            if sig.params[k].contains("'") && !is_mark(p.token(j), '{') { let _ = fits(sig.params[k], p.value_of(index, mut known, j, false).ty, mut binds) }
+            j = p.next_part(j, end)
+            k += 1
+        }
+    }
+    let ty = fill(sig.gives, binds)
+    Value { ty: if ty == "_" { "" } else { ty }, next: args.next, fails: sig.fails }
+}
+
+/// The token after the next comma, or `end`.
+fn Page.next_part(p: Page, i: u64, end: u64) -> u64 {
+    let j = i
+    while j < end {
+        let t = p.list[j]
+        if is_mark(t, ',') { return j + 1 }
+        if is_mark(t, '<') { if angle_end(p.list, j) is .Some(to) { j = to; continue } }
+        j = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(p.list, j) } else { j + 1 }
+    }
+    end
+}
+
+fn number_type(word: str) -> str {
+    if word.starts_with("'") { return "u8" }
+    for s in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"] { if word.ends_with(s) && !word.starts_with("0x") { return s.clone() } }
+    ""
+}
+
+fn Page.primary(p: Page, index: Index, mut known: Known, i: u64, stop: u64, header: bool) -> Value {
+    let t = p.token(i)
+    if i >= p.list.len() { return plain_value("", i) }
+    if t.tok == .Text { return plain_value("str", text_end(p.src, p.list, i)) }
+    if t.tok == .Number {
+        // `1.5` is three tokens.
+        if p.follows(i + 1, DOT) && p.token(i + 2).tok == .Number { return plain_value(if p.text(i + 2).ends_with("f32") { "f32" } else { "f64" }, i + 3) }
+        return plain_value(number_type(p.text(i)), i + 1)
+    }
+    if is_mark(t, '(') {
+        let end = bracket_end(p.list, i)
+        let parts: Vec<str> = []
+        let whole = p.value_of(index, mut known, i + 1, false)
+        if whole.next + 1 == end { return Value { ty: whole.ty.clone(), next: end, fails: whole.fails } }
+        let j = i + 1
+        while j + 1 < end {
+            let v = p.value_of(index, mut known, j, false)
+            parts.push(if has_type(v.ty) { v.ty } else { "_" })
+            j = p.next_part(j, end)
+        }
+        if parts.len() < 2 { return plain_value("", end) }
+        let ty = "("
+        for k in 0..parts.len() {
+            if k > 0 { ty.push(", ") }
+            ty.push(parts[k])
+        }
+        ty.push(")")
+        return plain_value(ty, end)
+    }
+    if is_mark(t, '[') {
+        let end = bracket_end(p.list, i)
+        let v = p.value_of(index, mut known, i + 1, false)
+        // `[0u8; 32]`
+        if is_mark(p.token(v.next), ';') { return plain_value("", end) }
+        let of = if has_type(v.ty) && v.fails == .No { v.ty } else { "_" }
+        return plain_value("std.Vec<$of>", end)
+    }
+    if t.tok != .Name || p.any_word(i, RESERVED) {
+        if p.any_word(i, "true false") { return plain_value("bool", i + 1) }
+        return plain_value("", i)
+    }
+    if is_local(p.roles[i]) { return plain_value(p.local_type(index, mut known, p.roles[i].id), i + 1) }
+    p.global(index, mut known, i, stop, header)
+}
+
+/// A path that starts with a declared name: a call, a constant, a variant or a struct.
+fn Page.global(p: Page, index: Index, mut known: Known, i: u64, stop: u64, header: bool) -> Value {
+    let end = i
+    while p.is_dot_at(end + 1) && p.token(end + 2).tok == .Name && end + 2 < stop && !(p.token(end + 1).fresh && is_upper(p.token(end + 2))) { end += 2 }
+    let j = end
+    loop {
+        if resolve(index, p.space, p.path(i, j)) is .Some(at) {
+            let s = index.list[at].clone()
+            if s.kind == .Fn {
+                let args = p.call_at(j, header)
+                return if args.is_call { p.call(index, mut known, s, "", args) } else { plain_value("", j + 1) }
+            }
+            if s.kind == .Const { return plain_value(const_type(index, s), j + 1) }
+            if s.kind == .Struct && j == end {
+                let args = p.call_at(j, true)
+                let brace = if args.angle == NOWHERE { j + 1 } else { args.next }
+                if header || !p.follows(brace, '{') { return plain_value("", j + 1) }
+                let ty = if args.angle == NOWHERE { bare_type(s) } else { p.written_type(index, i) }
+                return plain_value(ty, bracket_end(p.list, brace))
+            }
+            if s.kind == .Enum && j < end && variants_of(s.sig).contains(p.text(j + 2)) {
+                let v = j + 2
+                let next = if p.follows(v + 1, '(') || (!header && p.follows(v + 1, '{')) { bracket_end(p.list, v + 1) } else { v + 1 }
+                return plain_value(bare_type(s), next)
+            }
+            return plain_value("", end + 1)
+        }
+        if j == i { return plain_value("", end + 1) }
+        j -= 2
+    }
+}
+
+fn Page.is_dot_at(p: Page, i: u64) -> bool { is_mark(p.token(i), DOT) }
+
+/// The first token of the operand that ends at token `i`, or `None` when it has a leading dot.
+fn Page.chain_start(p: Page, i: u64) -> Option<u64> {
+    let j = i
+    loop {
+        let t = p.token(j)
+        if is_mark(t, '?') {
+            if j == 0 { return .None }
+            j -= 1
+            continue
+        }
+        if t.tok == .Text {
+            if t.to == t.from { return .None }
+            // A string with nothing in it, or a raw one. Others are rare before a dot.
+            if p.src.byte(t.from) == 'r' { return .Some(j) }
+            return if j > 0 && p.list[j - 1].tok == .Text && p.list[j - 1].to > p.list[j - 1].from { .Some(j - 1) } else { .None }
+        }
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') {
+            let open = p.bracket_start(j)?
+            if open == 0 || p.list[open].fresh { return .Some(open) }
+            let before = p.list[open - 1]
+            if is_mark(before, '>') {
+                let from = p.angle_start(open - 1) ?? { return .Some(open) }
+                if from == 0 || p.list[from - 1].tok != .Name { return .Some(open) }
+                j = from - 1
+            } else if before.tok == .Name && !one_of(p.src, before, RESERVED) && !(is_mark(t, ')') && p.any_word(open - 1, "in")) {
+                j = open - 1
+            } else if is_mark(before, ')') || (is_mark(t, ']') && (is_mark(before, ']') || is_mark(before, '?'))) {
+                j = open - 1
+                continue
+            } else {
+                return .Some(open)
+            }
+        } else if t.tok != .Name && t.tok != .Number {
+            return .None
+        }
+        // `j` is a name or a number: go on through the dot before it.
+        if j == 0 || !p.is_dot(j - 1) { return .Some(j) }
+        if j < 2 || !ends_value(p.src, p.list[j - 2]) || (p.list[j - 1].fresh && is_upper(p.list[j])) { return .None }
+        j -= 2
+    }
+}
+
+fn Page.bracket_start(p: Page, i: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let j = i
+    loop {
+        let t = p.list[j]
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') { depth += 1 }
+        if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { depth -= 1 }
+        if depth == 0 { return .Some(j) }
+        if j == 0 { return .None }
+        j -= 1
+    }
+}
+
+fn Page.angle_start(p: Page, i: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let j = i
+    loop {
+        if is_mark(p.list[j], '>') { depth += 1 }
+        if is_mark(p.list[j], '<') { depth -= 1 }
+        if depth == 0 { return .Some(j) }
+        if j == 0 || is_mark(p.list[j], '{') || is_mark(p.list[j], ';') { return .None }
+        j -= 1
+    }
+}
+
+/// The type of the value before the dot at token `dot`, or "".
+fn Page.before_dot(p: Page, index: Index, mut known: Known, dot: u64) -> str {
+    if dot == 0 { return "" }
+    let from = p.chain_start(dot - 1) ?? { return "" }
+    let v = p.chain(index, mut known, from, dot, false)
+    if v.next != dot || v.fails != .No { "" } else { v.ty }
+}
+
+/// The type of the local declared at token `id`, or "".
+fn Page.local_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
+    if known.types.get_cloned(id) is .Some(ty) { return ty }
+    // A local that needs its own type has none we can find.
+    known.types.insert(id, "")
+    let ty = p.declared_type(index, mut known, id)
+    known.types.insert(id, ty.clone())
+    ty
+}
+
+fn Page.declared_type(p: Page, index: Index, mut known: Known, id: u64) -> str {
+    let start = p.roles[id].from
+    if is_mark(p.token(id + 1), ':') { return p.written_type(index, id + 2) }
+    if start == NOWHERE || start > id || start == 0 { return "" }
+    let ty = ""
+    if p.word(start - 1, "let") {
+        let j = start
+        while j < p.list.len() && !is_mark(p.list[j], '=') && !is_mark(p.list[j], ':') {
+            j = if is_mark(p.list[j], '(') || is_mark(p.list[j], '{') { bracket_end(p.list, j) } else { j + 1 }
+        }
+        ty = if is_mark(p.token(j), ':') { p.written_type(index, j + 1) } else { settled(p.value_of(index, mut known, j + 1, false)) }
+    } else if p.word(start - 1, "for") {
+        let j = start
+        while j < p.list.len() && !p.word(j, "in") { j += 1 }
+        ty = element_of(settled(p.value_of(index, mut known, j + 1, true)))
+    } else if p.word(start - 1, "is") {
+        if start >= 2 {
+            let from = p.chain_start(start - 2) ?? { return "" }
+            let v = p.chain(index, mut known, from, start - 1, false)
+            if v.next == start - 1 { ty = settled(v) }
+        }
+    } else {
+        ty = p.matched_type(index, mut known, start)
+    }
+    p.part_type(index, start, ty, id)
+}
+
+fn settled(v: Value) -> str { if v.fails == .No { v.ty.clone() } else { "" } }
+
+/// The type of the value that the match arm starting at token `arm` is compared with.
+fn Page.matched_type(p: Page, index: Index, mut known: Known, arm: u64) -> str {
+    let j = arm
+    // Out to the brace of the match, then back to the word itself.
+    loop {
+        if j == 0 { return "" }
+        j -= 1
+        let t = p.list[j]
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') { j = p.bracket_start(j) ?? { return "" }; continue }
+        if is_mark(t, '{') { break }
+        if is_mark(t, '(') || is_mark(t, '[') { return "" }
+    }
+    let brace = j
+    loop {
+        if j == 0 { return "" }
+        j -= 1
+        let t = p.list[j]
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') { j = p.bracket_start(j) ?? { return "" }; continue }
+        if is_mark(t, '{') || is_mark(t, '(') || is_mark(t, '[') || p.word(j, "catch") { return "" }
+        if p.word(j, "match") { break }
+    }
+    let v = p.value_of(index, mut known, j + 1, true)
+    if v.next == brace { settled(v) } else { "" }
+}
+
+/// The type of the name at token `id` in the pattern at token `from`, which takes apart a `ty`.
+fn Page.part_type(p: Page, index: Index, from: u64, whole: str, id: u64) -> str {
+    let i = from
+    let ty = whole.clone()
+    // Each round goes one bracket deeper.
+    loop {
+        while p.any_word(i, "mut move view") { i += 1 }
+        if i == id { return ty }
+        if i > id || i >= p.list.len() { return "" }
+        // Past the alternatives before the one that holds the name.
+        let end = i
+        while end < id && !is_mark(p.list[end], '|') {
+            let t = p.list[end]
+            let next = if is_mark(t, '(') || is_mark(t, '{') || is_mark(t, '[') { bracket_end(p.list, end) } else { end + 1 }
+            if next > id && next != end + 1 { break }
+            end = next
+        }
+        if end < id && is_mark(p.list[end], '|') { i = end + 1; continue }
+        let open = end
+        if !is_mark(p.token(open), '(') && !is_mark(p.token(open), '{') { return "" }
+        // Which part holds the name, and where that part starts.
+        let part = open + 1
+        let k: u64 = 0
+        let stop = bracket_end(p.list, open)
+        loop {
+            let next = p.next_part(part, stop)
+            if next > id { break }
+            part = next
+            k += 1
+        }
+        while p.any_word(part, "mut move view") { part += 1 }
+        if open == i {
+            ty = if head_of(ty) == "(" { arg_of(ty, k) } else { "" }
+            i = part
+            continue
+        }
+        let fields = p.pattern_fields(index, ty, i, open - 1)
+        ty = ""
+        if is_mark(p.list[open], '(') {
+            if k < fields.len() { ty = fields[k].1.clone() }
+            i = part
+            continue
+        }
+        let name = p.text(part)
+        for f in fields { if f.0 == name { ty = f.1.clone() } }
+        i = if is_mark(p.token(part + 1), ':') { part + 2 } else { part }
+    }
+}
+
+/// What the pattern path from token `i` to token `end` takes out of a `ty`.
+fn Page.pattern_fields(p: Page, index: Index, ty: str, i: u64, end: u64) -> Vec<(str, str)> {
+    if p.is_dot(i) { return if end == i + 1 { variant_fields(index, ty, p.text(end)) } else { [] } }
+    if p.list[i].tok != .Name { return [] }
+    let path = p.path(i, end)
+    if resolve(index, p.space, path) is .Some(at) {
+        let s = index.list[at].clone()
+        return struct_fields(index, if head_of(ty) == s.path { ty } else { bare_type(s) })
+    }
+    let at = resolve(index, p.space, parent_of(path)) ?? { return [] }
+    let s = index.list[at].clone()
+    variant_fields(index, if head_of(ty) == s.path { ty } else { bare_type(s) }, p.text(end))
+}
+
+/// The function called by the name at token `i`; `bound` when the value before the dot is its first argument.
+@derive(Copy)
+struct Callee { symbol: u64, bound: bool }
+
+fn Page.callee(p: Page, index: Index, mut known: Known, i: u64) -> Option<Callee> {
+    if p.path_start(i) is .Some(from) {
+        if !is_local(p.roles[from]) {
+            if resolve(index, p.space, p.path(from, i)) is .Some(at) {
+                return if index.list[at].kind == .Fn { .Some(Callee { symbol: at, bound: false }) } else { .None }
+            }
+        }
+    }
+    if i == 0 || !p.is_dot(i - 1) { return .None }
+    let at = method_of(index, p.before_dot(index, mut known, i - 1), p.text(i)) ?? { return .None }
+    .Some(Callee { symbol: at, bound: true })
+}

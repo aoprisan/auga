@@ -27,9 +27,11 @@ pub enum What {
     Hidden,
 }
 
+/// `from` is where the pattern that declares a local starts.
+///
 /// `open` is also set on `qty` in `Line { qty }`, which names a field and a local at once.
 @derive(Copy, Eq, Show)
-pub struct Role { pub what: What, pub id: u64, pub open: u64 }
+pub struct Role { pub what: What, pub id: u64, pub open: u64, pub from: u64 }
 
 @derive(Copy, Eq)
 enum Shape { Block, Match, Literal, Fields, Variants, Payload, Operations, Layer, Group, List, Pattern }
@@ -70,6 +72,8 @@ struct Reader {
     roles: Vec<Role>,
     set: Vec<bool>,
     frames: Vec<Frame>,
+    /// For each frame, where the pattern being read directly inside it starts.
+    began: Vec<u64>,
     live: Vec<u64>,
     later: Vec<Later>,
     /// The end of the type arguments or closure parameters being read, whose commas separate nothing else.
@@ -82,9 +86,7 @@ struct Reader {
 /// names, so they are recognised by what follows them.
 const RESERVED: str = "_ break const continue defer else ensures enum errdefer false fn for if is let loop match move mut namespace priv provide recur region requires return self struct test true try while"
 
-fn token_at(r: Reader, i: u64) -> Token {
-    if i < r.list.len() { r.list[i] } else { Token { tok: .Mark, byte: 0, from: 0, to: 0, fresh: true } }
-}
+fn token_at(r: Reader, i: u64) -> Token { token_in(r.list, i) }
 
 /// The token `back` places before `i`.
 fn token_before(r: Reader, i: u64, back: u64) -> Token { if i >= back { token_at(r, i - back) } else { token_at(r, NOWHERE) } }
@@ -135,7 +137,7 @@ fn starts_statement(r: Reader, i: u64, head: Ahead) -> bool {
 
 fn mark(mut r: Reader, i: u64, what: What, id: u64, open: u64) {
     if i < r.roles.len() {
-        r.roles[i] = Role { what, id, open }
+        r.roles[i] = Role { what, id, open, from: NOWHERE }
         r.set[i] = true
     }
 }
@@ -156,7 +158,8 @@ fn find_local(r: Reader, i: u64, floor: u64) -> Option<u64> {
     .None
 }
 
-fn end_statement(mut r: Reader, f: u64) {
+fn end_statement(mut r: Reader, f: u64, next: u64) {
+    r.began[f] = next
     let frame = r.frames[f]
     r.live.truncate(frame.live)
     let kept: Vec<Later> = []
@@ -176,12 +179,16 @@ fn set_head(mut r: Reader, f: u64, head: Ahead, owner: u64) {
     r.frames[f] = Frame { head, head_base: r.live.len(), head_owner: owner, ..r.frames[f] }
 }
 
+fn token_in(list: Vec<Token>, i: u64) -> Token {
+    if i < list.len() { list[i] } else { Token { tok: .Mark, byte: 0, from: 0, to: 0, fresh: true } }
+}
+
 /// The token after the bracket that opens at `i`. Counts every kind of bracket alike.
-fn after_bracket(r: Reader, i: u64) -> u64 {
+fn bracket_end(list: Vec<Token>, i: u64) -> u64 {
     let depth: u64 = 0
     let j = i
-    while j < r.list.len() {
-        let t = r.list[j]
+    while j < list.len() {
+        let t = list[j]
         if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { depth += 1 }
         if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') {
             if depth <= 1 { return j + 1 }
@@ -191,6 +198,21 @@ fn after_bracket(r: Reader, i: u64) -> u64 {
     }
     j
 }
+
+/// Where the string that opens at token `i` ends.
+fn text_end(src: str, list: Vec<Token>, i: u64) -> u64 {
+    if src.byte(list[i].from) == 'r' { return i + 1 }
+    let j = i + 1
+    while j < list.len() {
+        let t = list[j]
+        if is_mark(t, '(') { j = bracket_end(list, j); continue }
+        j += 1
+        if t.tok == .Text && t.to > t.from { break }
+    }
+    j
+}
+
+fn after_bracket(r: Reader, i: u64) -> u64 { bracket_end(r.list, i) }
 
 /// Declares `T` and `K` in `<T, K: std.Ord>`, and gives the token after the `>`.
 fn read_generics(mut r: Reader, i: u64) -> u64 {
@@ -329,8 +351,12 @@ fn open_list(mut r: Reader, i: u64) {
         j = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { after_bracket(r, j) } else { j + 1 }
     }
     if j >= end { push_frame(mut r, i, .Group, base, NOWHERE); return }
+    let start = j + 1
     while j < end && !is_word(r, j, "in") {
-        if is_name(r, j) && !is_upper(r.list[j]) && !is_mark(token_before(r, j, 1), '.') { declare(mut r, j) }
+        if is_name(r, j) && !is_upper(r.list[j]) && !is_mark(token_before(r, j, 1), '.') {
+            declare(mut r, j)
+            r.roles[j].from = start
+        }
         j += 1
     }
     push_frame(mut r, i, .List, base, NOWHERE)
@@ -352,17 +378,17 @@ fn show_later(mut r: Reader, f: u64) {
 }
 
 /// The `>` that closes the `<` at `i`, if that begins type arguments and isn't a comparison.
-fn angle_end(r: Reader, i: u64) -> Option<u64> {
+fn angle_end(list: Vec<Token>, i: u64) -> Option<u64> {
     let depth: u64 = 0
     let j = i
-    while j < r.list.len() {
-        let t = r.list[j]
+    while j < list.len() {
+        let t = list[j]
         if t.tok != .Name && t.tok != .Number && t.tok != .Arrow && t.tok != .Mark { return .None }
         if is_mark(t, '{') || is_mark(t, '}') || is_mark(t, '=') { return .None }
         if is_mark(t, '<') { depth += 1 }
         if is_mark(t, '>') {
             if depth <= 1 {
-                let next = token_at(r, j + 1)
+                let next = token_in(list, j + 1)
                 return if is_mark(next, '(') || is_mark(next, '.') || is_mark(next, '{') { .Some(j) } else { .None }
             }
             depth -= 1
@@ -383,6 +409,7 @@ fn is_pattern_brace(r: Reader, i: u64, head: Ahead) -> bool {
 fn push_frame(mut r: Reader, i: u64, shape: Shape, base: u64, owner: u64) {
     let live = r.live.len()
     let mode = if shape == .Match { Mode.Arm } else { Mode.Plain }
+    r.began.push(i + 1)
     r.frames.push(Frame { shape, start: if owner == NOWHERE { i } else { owner }, base, live, mode, before: live, head: .Nothing, head_base: live, head_owner: NOWHERE, bar: NOWHERE })
 }
 
@@ -431,6 +458,7 @@ fn close_bracket(mut r: Reader) {
     if r.frames.len() <= 1 { return }
     end_bars(mut r, r.frames.len() - 1)
     let frame = r.frames.pop() ?? { return }
+    let _ = r.began.pop() ?? 0
     let f = r.frames.len()
     let kept: Vec<Later> = []
     for l in r.later { if l.frame < f { kept.push(l) } }
@@ -466,6 +494,7 @@ fn read_keyword(mut r: Reader, i: u64, f: u64) -> bool {
     let next = token_at(r, i + 1)
     let t = token_at(r, i)
     let names = next.tok == .Name && !next.fresh
+    if is_word(r, i, "let") || is_word(r, i, "is") || is_word(r, i, "for") { r.began[f] = i + 1 }
     if is_word(r, i, "let") { set_mode(mut r, f, .Let); return true }
     if is_word(r, i, "is") { set_mode(mut r, f, .Is); return true }
     if is_word(r, i, "for") {
@@ -545,6 +574,7 @@ fn bind(mut r: Reader, i: u64, f: u64, open: u64) {
     let owner = r.frames[top]
     if owner.mode == .Let || owner.mode == .For {
         mark(mut r, i, .Local, i, open)
+        r.roles[i].from = r.began[top]
         r.later.push(Later { frame: top, id: i, body: owner.mode == .For })
         return
     }
@@ -554,6 +584,7 @@ fn bind(mut r: Reader, i: u64, f: u64, open: u64) {
         return
     }
     mark(mut r, i, .Local, i, open)
+    r.roles[i].from = r.began[top]
     r.live.push(i)
 }
 
@@ -589,9 +620,9 @@ fn read_name(mut r: Reader, i: u64, f: u64) {
 
 /// The role of every token in `list`, which must come from `src`. Brackets and such are `Other`.
 pub fn roles_of(src: str, list: Vec<Token>) -> Vec<Role> {
-    let r = Reader { src: src.clone(), list: list.clone(), roles: [], set: [], frames: [], live: [], later: [], angle: 0, types: 0 }
+    let r = Reader { src: src.clone(), list: list.clone(), roles: [], set: [], frames: [], began: [], live: [], later: [], angle: 0, types: 0 }
     for _t in list {
-        r.roles.push(Role { what: .Other, id: NOWHERE, open: NOWHERE })
+        r.roles.push(Role { what: .Other, id: NOWHERE, open: NOWHERE, from: NOWHERE })
         r.set.push(false)
     }
     push_frame(mut r, 0, .Block, 0, NOWHERE)
@@ -600,7 +631,7 @@ pub fn roles_of(src: str, list: Vec<Token>) -> Vec<Role> {
         let f = r.frames.len() - 1
         let frame = r.frames[f]
         let sequence = frame.shape != .Pattern && frame.shape != .Group && frame.shape != .Literal && frame.shape != .Payload && frame.shape != .List
-        if sequence && frame.mode != .Arm && t.fresh && starts_statement(r, i, frame.head) { end_statement(mut r, f) }
+        if sequence && frame.mode != .Arm && t.fresh && starts_statement(r, i, frame.head) { end_statement(mut r, f, i) }
         if t.tok == .Name {
             if !r.set[i] { read_name(mut r, i, f) }
             continue
@@ -629,9 +660,9 @@ pub fn roles_of(src: str, list: Vec<Token>) -> Vec<Role> {
         } else if t.byte == ')' || t.byte == ']' || t.byte == '}' {
             close_bracket(mut r)
         } else if t.byte == ';' || (t.byte == ',' && frame.shape == .Match && i >= r.angle) {
-            if sequence { end_statement(mut r, f) }
+            if sequence { end_statement(mut r, f, i + 1) }
         } else if t.byte == '<' && i >= r.angle {
-            r.angle = angle_end(r, i) ?? r.angle
+            r.angle = angle_end(r.list, i) ?? r.angle
         } else if frame.mode == .Let && (t.byte == '=' || t.byte == ':') {
             set_mode(mut r, f, .Plain)
         } else if frame.mode == .Is && t.byte != '.' && t.byte != '|' && t.byte != '-' {

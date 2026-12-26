@@ -87,7 +87,12 @@ pub fn read_source(text: str, origin: str, mut into: Vec<Symbol>) {
     let owner = ""
     let doc = ""
     let at: u64 = 0
+    let quoted = long_strings(text)
+    let k: u64 = 0
     while at < text.len() {
+        while k < quoted.len() && quoted[k].1 <= at { k += 1 }
+        // Code quoted in a string that spans lines declares nothing.
+        if k < quoted.len() && quoted[k].0 < at { at = quoted[k].1; continue }
         let end = text.find_from("\n", at) ?? text.len()
         let line = text[at..end].clone()
         let here = at
@@ -138,11 +143,27 @@ fn word_before(text: str, at: u64) -> str {
     path_before(text, i)
 }
 
+/// From where to where each string that spans lines goes.
+fn long_strings(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let list = tokens(text)
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].tok != .Text { i += 1; continue }
+        let from = list[i].from
+        i = text_end(text, list, i)
+        let to = list[i - 1].to
+        if text[from..to].contains("\n") { out.push((from, to)) }
+    }
+    out
+}
+
 /// A declaration without its body, on one line. Struct and enum bodies are kept.
 fn signature(text: str, from: u64, kind: Kind) -> str {
     let keep_body = kind == .Struct || kind == .Enum
     let out = std.bytes.Bytes.new()
     let depth: u64 = 0
+    let last: u8 = 0
     let i = from
     let limit = std.num.min(text.len(), from + 4000)
     while i < limit {
@@ -155,7 +176,9 @@ fn signature(text: str, from: u64, kind: Kind) -> str {
             let next = i + 1
             while next < limit && is_space(text.byte(next)) { next += 1 }
             let word = path_after(text, next)
-            if !(word == "needs" || word == "fails" || word == "requires" || word == "ensures" || word == "where") { break }
+            // Type parameters may stand one to a line.
+            let open = last == '<' || last == ','
+            if !open && !(word == "needs" || word == "fails" || word == "requires" || word == "ensures" || word == "where") { break }
         }
         if b == '{' && depth == 0 && !keep_body {
             let word = word_before(text, i)
@@ -167,6 +190,7 @@ fn signature(text: str, from: u64, kind: Kind) -> str {
             if out.len() > 0 && !is_space(out.view_of()[out.len() - 1]) { out.push_byte(' ') }
         } else {
             out.push_byte(b)
+            last = b
         }
         i += 1
         if keep_body && b == '}' && depth == 0 { break }

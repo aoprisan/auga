@@ -1,7 +1,7 @@
 /// Completion and call help, worked out from the symbol index and the text around the cursor.
 ///
-/// Types are read from what the source says (`x: T`, `let x = T.new()`, `let x = T { .. }`), not
-/// inferred. When that isn't enough, nothing is offered: `blood lsp` has the real type checker.
+/// Types come from `infer.blood`. When a type isn't evident, nothing is offered: `blood lsp` has the
+/// real type checker.
 namespace auga
 
 @derive(Copy, Eq, Show)
@@ -17,18 +17,11 @@ const KEYWORDS: str = "assert break catch const continue defer else enum errdefe
 
 const PRELUDE: str = "Map Option Ordering Result Set Vec"
 
-/// The first symbol called exactly `path`. Files listed later win, so open buffers go last.
-fn lookup(index: Vec<Symbol>, path: str) -> Option<u64> {
-    let i = index.len()
-    while i > 0 {
-        i -= 1
-        if index[i].path == path { return .Some(i) }
-    }
-    .None
-}
+/// The symbol called exactly `path`.
+fn lookup(index: Index, path: str) -> Option<u64> { index.at.get_cloned_str(path) }
 
 /// Resolves `name` as code inside `space` would: innermost namespace outwards, then `std`.
-fn resolve(index: Vec<Symbol>, space: str, name: str) -> Option<u64> {
+fn resolve(index: Index, space: str, name: str) -> Option<u64> {
     if name.is_empty() { return .None }
     let scope = space.clone()
     while !scope.is_empty() {
@@ -37,30 +30,6 @@ fn resolve(index: Vec<Symbol>, space: str, name: str) -> Option<u64> {
     }
     if lookup(index, name) is .Some(at) { return .Some(at) }
     lookup(index, "std.${name}")
-}
-
-/// `str` and the number types keep their methods in a `std` module instead of on a type.
-fn method_home(index: Vec<Symbol>, space: str, type_name: str) -> str {
-    if type_name == "str" { return "std.text" }
-    if type_name == "Vec" || type_name == "Map" || type_name == "Set" || type_name == "Option" || type_name == "Result" {
-        return "std.${type_name}"
-    }
-    let at = resolve(index, space, type_name) ?? { return "" }
-    index[at].path.clone()
-}
-
-/// The type a signature returns, without its generics.
-pub fn return_type(sig: str) -> str {
-    let depth: u64 = 0
-    let i: u64 = 0
-    while i + 2 < sig.len() {
-        let b = sig.byte(i)
-        if b == '(' { depth += 1 }
-        if b == ')' && depth > 0 { depth -= 1 }
-        if depth == 0 && b == '-' && sig.byte(i + 1) == '>' { return type_at(sig, i + 2) }
-        i += 1
-    }
-    ""
 }
 
 /// The type written at `from`, after any `mut`, `move` or `view`.
@@ -132,93 +101,6 @@ fn item_start(src: str, end: u64) -> u64 {
     0
 }
 
-/// The declared or evident type of a local called `name`, or "".
-fn local_type(index: Vec<Symbol>, space: str, src: str, end: u64, name: str) -> str {
-    let from = item_start(src, end)
-    let i = end
-    while i > from {
-        i -= 1
-        if !src.matches_at(i, name) || (i > 0 && (is_ident(src.byte(i - 1)) || src.byte(i - 1) == DOT)) { continue }
-        if declared_type(index, space, src, i, name.len(), end) is .Some(found) { return found }
-    }
-    ""
-}
-
-/// The type in the declaration whose name is at `i`, "" when it isn't evident, or `None` when
-/// this isn't a declaration. Reads no further than `end`.
-fn declared_type(index: Vec<Symbol>, space: str, src: str, i: u64, len: u64, end: u64) -> Option<str> {
-    let j = i + len
-    if j >= end || is_ident(src.byte(j)) { return .None }
-    while j < end && src.byte(j) == ' ' { j += 1 }
-    if j + 1 >= end { return .None }
-    if src.byte(j) == ':' { return .Some(type_at(src, j + 1)) }
-    if src.byte(j) != '=' || src.byte(j + 1) == '=' { return .None }
-    if word_before(src, i) != "let" { return .None }
-    j += 1
-    while j < end && src.byte(j) == ' ' { j += 1 }
-    if j >= end { return .Some("") }
-    if src.byte(j) == QUOTE { return .Some("str") }
-    if src.byte(j) == '[' { return .Some("Vec") }
-    let value = path_after(src, j)
-    let k = j + value.len()
-    if k < end && src.byte(k) == '<' { k = (src.find_from(">", k) ?? { return .Some("") }) + 1 }
-    while k < end && src.byte(k) == ' ' { k += 1 }
-    if k < end && src.byte(k) == '{' { return .Some(value) }
-    if k < end && src.byte(k) == '(' {
-        let at = callee(index, space, src, j, value) ?? { return .Some("") }
-        let made = return_type(index[at.symbol].sig)
-        return .Some(full_type(index, parent_of(index[at.symbol].path), made))
-    }
-    .Some("")
-}
-
-/// `name` as a full path when the index knows it, so it still resolves outside its own module.
-fn full_type(index: Vec<Symbol>, space: str, name: str) -> str {
-    if name == "str" || name == "Vec" || name == "Map" || name == "Set" || name == "Option" || name == "Result" { return name.clone() }
-    let at = resolve(index, space, name) ?? { return name.clone() }
-    index[at].path.clone()
-}
-
-/// The type of a receiver such as `req` or `req.header`, or "".
-fn receiver_type(index: Vec<Symbol>, space: str, src: str, end: u64, path: str) -> str {
-    let parts = path.split(".")
-    through(index, space, local_type(index, space, src, end, parts[0]), parts)
-}
-
-/// The type reached from a value of type `first` through the fields after `parts[0]`, or "".
-fn through(index: Vec<Symbol>, space: str, first: str, parts: Vec<str>) -> str {
-    let found = first.clone()
-    for i in 1..parts.len() {
-        if found.is_empty() { return "" }
-        let at = resolve(index, space, found) ?? { return "" }
-        let next = ""
-        for f in fields_of(index[at].sig, true) {
-            if f.0 == parts[i] { next = full_type(index, parent_of(index[at].path), f.1) }
-        }
-        found = next
-    }
-    found
-}
-
-@derive(Copy)
-struct Callee { symbol: u64, bound: bool }
-
-/// The function that `path` calls; `bound` when the text before the last dot is its first argument.
-fn callee(index: Vec<Symbol>, space: str, src: str, at: u64, path: str) -> Option<Callee> {
-    if path.contains(".") {
-        let owner = parent_of(path)
-        let kind = receiver_type(index, space, src, at, owner)
-        if !kind.is_empty() {
-            let home = method_home(index, space, kind)
-            let found = lookup(index, join_path(home, last_segment(path))) ?? { return .None }
-            return .Some(Callee { symbol: found, bound: true })
-        }
-    }
-    let found = resolve(index, space, path) ?? { return .None }
-    if index[found].kind != .Fn { return .None }
-    .Some(Callee { symbol: found, bound: false })
-}
-
 fn sort_of(kind: Kind) -> Sort {
     match kind {
         .Fn => .Function
@@ -239,33 +121,29 @@ fn Items.add(mut out: Items, move item: Item) {
     if out.seen.insert(item.label.clone()) { out.list.push(move item) }
 }
 
-/// Whether `s` can be called with a dot on a value whose methods live in `home`.
-fn takes(s: Symbol, home: str) -> bool {
-    if s.kind != .Fn { return false }
-    let first = params_of(s.sig)
-    if first.is_empty() { return false }
-    let colon = first[0].find(":") ?? { return false }
-    let kind = last_segment(type_at(first[0], colon + 1))
-    if home == "std.text" { kind == "str" } else { kind == last_segment(home) }
-}
-
 /// Everything directly under `home`; deeper paths are offered as the module that leads to them.
-fn children(index: Vec<Symbol>, home: str, methods: bool, mut out: Items) {
+fn children(index: Index, home: str, mut out: Items) {
     let prefix = "${home}."
-    for s in index {
+    for s in index.list {
         if !s.path.starts_with(prefix) { continue }
         let from = prefix.len()
         let dot = s.path.find_from(".", from) ?? s.path.len()
         let label = s.path[from..dot].clone()
-        if dot < s.path.len() {
-            if !methods && lookup(index, "$prefix$label") is .None {
-                out.add(Item { label, sort: .Module, detail: "", doc: "" })
-            }
-            continue
+        if dot == s.path.len() {
+            out.add(Item { label, sort: sort_of(s.kind), detail: s.sig.clone(), doc: s.doc.clone() })
+        } else if lookup(index, "$prefix$label") is .None {
+            out.add(Item { label, sort: .Module, detail: "", doc: "" })
         }
-        if methods && !takes(s, home) { continue }
-        let sort = if methods { Sort.Method } else { sort_of(s.kind) }
-        out.add(Item { label, sort, detail: s.sig.clone(), doc: s.doc.clone() })
+    }
+}
+
+/// The functions under `home` that take a `ty` first.
+fn methods(index: Index, home: str, ty: str, mut out: Items) {
+    let prefix = "${home}."
+    for s in index.list {
+        if s.kind != .Fn || !s.path.starts_with(prefix) || parent_of(s.path) != home { continue }
+        if !takes(signature_of(index, s), ty) { continue }
+        out.add(Item { label: last_segment(s.path), sort: .Method, detail: s.sig.clone(), doc: s.doc.clone() })
     }
 }
 
@@ -288,24 +166,33 @@ fn locals(src: str, end: u64, mut out: Items) {
     }
 }
 
-fn plain(index: Vec<Symbol>, space: str, src: str, start: u64, mut out: Items) {
+fn plain(index: Index, space: str, src: str, start: u64, mut out: Items) {
     locals(src, start, mut out)
     let scope = space.clone()
     while !scope.is_empty() {
-        children(index, scope, false, mut out)
+        children(index, scope, mut out)
         scope = parent_of(scope)
     }
     for word in KEYWORDS.split(" ") { out.add(Item { label: word.clone(), sort: .Keyword, detail: "", doc: "" }) }
     for word in PRELUDE.split(" ") { out.add(Item { label: word.clone(), sort: .Type, detail: "std.$word", doc: "" }) }
-    for s in index {
+    for s in index.list {
         let dot = s.path.find(".") ?? { continue }
         let root = s.path[0..dot]
         if !out.seen.contains_str(root) { out.add(Item { label: root.clone(), sort: .Module, detail: "", doc: "" }) }
     }
 }
 
+/// The fields and methods of a value of type `ty`.
+fn members(index: Index, space: str, ty: str, mut out: Items) {
+    if lookup(index, head_of(ty)) is .Some(at) {
+        let inside = join_path(space, "").starts_with(join_path(parent_of(index.list[at].path), ""))
+        for f in fields_of(index.list[at].sig, inside) { out.add(Item { label: f.0.clone(), sort: .Field, detail: f.1.clone(), doc: "" }) }
+    }
+    for home in homes_of(ty) { methods(index, home, ty, mut out) }
+}
+
 /// What to offer at byte `at` of `src`.
-pub fn complete(index: Vec<Symbol>, src: str, at: u64) -> Vec<Item> {
+pub fn complete(index: Index, src: str, at: u64) -> Vec<Item> {
     let out = Items { list: [], seen: Set.new() }
     if locate(src, at).place != .Code { return [] }
     let space = namespace_of(src)
@@ -315,35 +202,34 @@ pub fn complete(index: Vec<Symbol>, src: str, at: u64) -> Vec<Item> {
         plain(index, space, src, start, mut out)
         return move out.list
     }
+    let page = Page.new(src)
+    let last = at - last_segment(path).len() - 1
+    if page.list.find_index({ t => is_mark(t, DOT) && t.from == last }) is .Some(dot) {
+        let ty = page.before_dot(index, mut Known.new(), dot)
+        if has_type(ty) {
+            members(index, space, ty, mut out)
+            return move out.list
+        }
+    }
     let owner = parent_of(path)
     if owner.is_empty() {
         // `.Some` and friends; after `)` or `]` this is a call chain, whose type we don't know.
-        if start > 0 && (src.byte(start - 1) == ')' || src.byte(start - 1) == ']') { return [] }
+        if start > 0 && (src.byte(start - 1) == ')' || src.byte(start - 1) == ']' || src.byte(start - 1) == '?') { return [] }
         for v in ["Some", "None", "Ok", "Err"] { out.add(Item { label: v.clone(), sort: .Variant, detail: "", doc: "" }) }
         return move out.list
     }
-    let kind = receiver_type(index, space, src, start, owner)
-    if !kind.is_empty() {
-        if resolve(index, space, kind) is .Some(found) {
-            let inside = join_path(space, "").starts_with(join_path(parent_of(index[found].path), ""))
-            for f in fields_of(index[found].sig, inside) { out.add(Item { label: f.0.clone(), sort: .Field, detail: f.1.clone(), doc: "" }) }
-        }
-        let home = method_home(index, space, kind)
-        if !home.is_empty() { children(index, home, true, mut out) }
-        return move out.list
-    }
     if resolve(index, space, owner) is .Some(found) {
-        if index[found].kind == .Enum {
-            for v in variants_of(index[found].sig) { out.add(Item { label: v.clone(), sort: .Variant, detail: "", doc: "" }) }
+        if index.list[found].kind == .Enum {
+            for v in variants_of(index.list[found].sig) { out.add(Item { label: v.clone(), sort: .Variant, detail: "", doc: "" }) }
         }
     }
     let scope = space.clone()
     while !scope.is_empty() {
-        children(index, join_path(scope, owner), false, mut out)
+        children(index, join_path(scope, owner), mut out)
         scope = parent_of(scope)
     }
-    children(index, owner, false, mut out)
-    children(index, "std.$owner", false, mut out)
+    children(index, owner, mut out)
+    children(index, "std.$owner", mut out)
     move out.list
 }
 
@@ -373,7 +259,7 @@ pub fn params_of(sig: str) -> Vec<str> {
 }
 
 /// The signature of the call around the cursor.
-pub fn help(index: Vec<Symbol>, src: str, at: u64) -> Option<Help> {
+pub fn help(index: Index, src: str, at: u64) -> Option<Help> {
     let here = locate(src, at)
     if here.place == .Comment { return .None }
     let i = here.open.len()
@@ -394,10 +280,11 @@ pub fn help(index: Vec<Symbol>, src: str, at: u64) -> Option<Help> {
         }
         let path = path_before(src, end)
         if path.is_empty() { continue }
-        let start = end - path.len()
-        if word_before(src, start) == "fn" { return .None }
-        let found = callee(index, namespace_of(src), src, start, path) ?? { return .None }
-        let s = index[found.symbol].clone()
+        if word_before(src, end - path.len()) == "fn" { return .None }
+        let page = Page.new(src)
+        let name = page.list.find_index { t => t.tok == .Name && t.to == end } ?? { return .None }
+        let found = page.callee(index, mut Known.new(), name) ?? { return .None }
+        let s = index.list[found.symbol].clone()
         let active = open.commas + (if found.bound { 1 } else { 0 })
         return .Some(Help { label: s.sig.clone(), doc: s.doc.clone(), params: params_of(s.sig), active })
     }

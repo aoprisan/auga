@@ -19,7 +19,7 @@ fn name_token(p: Page, at: u64) -> Option<u64> {
 }
 
 /// Where the name at byte `at` is, or `None` when there is no name.
-pub fn can_rename(index: Vec<Symbol>, src: str, at: u64) -> Option<(u64, u64)> fails { Refused } {
+pub fn can_rename(index: Index, src: str, at: u64) -> Option<(u64, u64)> fails { Refused } {
     let p = Page.new(src)
     let i = name_token(p, at) ?? { return .None }
     let _ = target(p, index, i)?
@@ -27,7 +27,7 @@ pub fn can_rename(index: Vec<Symbol>, src: str, at: u64) -> Option<(u64, u64)> f
 }
 
 /// The edits that rename the local at byte `at` to `name`.
-pub fn rename(index: Vec<Symbol>, src: str, at: u64, name: str) -> Vec<Edit> fails { Refused } {
+pub fn rename(index: Index, src: str, at: u64, name: str) -> Vec<Edit> fails { Refused } {
     let p = Page.new(src)
     let i = name_token(p, at) ?? { fail Refused { why: NOT_LOCAL.clone() } }
     let it = target(p, index, i)?
@@ -74,7 +74,7 @@ pub fn apply(src: str, edits: Vec<Edit>) -> str {
     out
 }
 
-fn target(p: Page, index: Vec<Symbol>, i: u64) -> Target fails { Refused } {
+fn target(p: Page, index: Index, i: u64) -> Target fails { Refused } {
     let role = p.roles[i]
     if !is_local(role) { fail Refused { why: NOT_LOCAL.clone() } }
     let name = p.text(i)
@@ -91,7 +91,7 @@ fn target(p: Page, index: Vec<Symbol>, i: u64) -> Target fails { Refused } {
 }
 
 /// Whether the path that starts at token `i` leads to something in the index.
-fn is_known(p: Page, index: Vec<Symbol>, i: u64) -> bool {
+fn is_known(p: Page, index: Index, i: u64) -> bool {
     let j = i
     loop {
         if resolve(index, p.space, p.path(i, j)) is .Some(_) { return true }

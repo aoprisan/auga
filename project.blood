@@ -104,5 +104,5 @@ pub fn load(root: str) -> Project needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         read_packages(read_or_empty(std.path.join(docs, "pkg.sig")), manifests, mut index)
     }
     index.append_move(move sources)
-    Project { index, files: texts }
+    Project { index: Index.new(move index), files: texts }
 }

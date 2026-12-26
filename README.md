@@ -22,8 +22,8 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 
 ## Limits
 
-- Types come from what the source says: `x: T`, `let x = T.new()`, `let x = T { .. }`. There is no inference, so call chains (`f().`) and closure parameters get nothing.
-- Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above, so uses after a call chain are missing. `.Some`-style variants without their enum's name are left out too.
+- Types follow what is written: annotations, calls, fields, indexing, `?` and `??`, `for` loops, and the patterns in `let`, `match` and `is`. Where that isn't enough, nothing is offered. Parameters of a closure get nothing unless their type is written, nor does what a `.Err` holds after `try`.
+- Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above, so uses on a closure's parameter are missing. `.Some`-style variants without their enum's name are left out too.
 - Rename works on locals and parameters only. It refuses with a reason when the new name is taken, when something outside the function may read a parameter's name (an attribute, or a derive on a service), or when the code can't be followed.
 - Unopened files are read once, at startup. Restart the server after changing branches.
 - Blood is pre-alpha. A new release can change the `.sig` format or the syntax `symbols.blood` reads.
@@ -38,6 +38,8 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 | `scopes.blood` | Which declaration each local belongs to; no I/O |
 | `references.blood` | Find references; no I/O |
 | `rename.blood` | Rename of locals, and when to refuse; no I/O |
+| `types.blood` | Types as text, read from declarations: fields, variants, signatures, generics |
+| `infer.blood` | The type of an expression or local |
 | `project.blood` | Finds the toolchain and the project's files |
 | `server.blood` | LSP messages; no I/O |
 | `main.blood` | stdin and stdout |

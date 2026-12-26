@@ -33,15 +33,30 @@ fn std.text.join(xs: Vec<str>, sep: str) -> str
 struct std.bytes.Bytes { priv raw: Vec<u8> }
 fn std.bytes.Bytes.new() -> Bytes
 fn std.bytes.Bytes.push_byte(mut b: Bytes, x: u8)
+struct std.Vec<T> { priv raw: u64 }
 fn std.Vec.push<T>(mut v: Vec<T>, move x: T)
+fn std.Vec.first<T: std.Clone>(v: Vec<T>) -> std.Option<T>
+fn std.Vec.take_at<T>(mut v: Vec<T>, i: u64) -> T fails { std.NotFound }
+fn std.Vec.zip<A, B>(a: Vec<A>, b: Vec<B>) -> Vec<(A, B)>
+struct std.Map<K, V> { priv raw: u64 }
+fn std.Map.entries<K, V>(m: Map<K, V>) -> Vec<(K, V)>
+enum std.Option<T> { None, Some { value: T } }
+fn std.Option.is_some<T>(o: std.Option<T>) -> bool
+enum std.Result<T, E> { Ok { value: T }, Err { error: E } }
+struct std.NotFound {}
+fn std.slice.swap<T>(mut xs: [T], i: u64, j: u64)
 impl std.Eq for std.bytes.Bytes
 """
 
-fn sample() -> Vec<Symbol> {
+fn sample() -> Index { sample_with("") }
+
+/// The sample symbols, and those of `src`.
+fn sample_with(src: str) -> Index {
     let out: Vec<Symbol> = []
     read_sig(STD, "std", mut out)
     read_source(SHOP, "/p/cart.blood", mut out)
-    out
+    read_source(src, "/p/here.blood", mut out)
+    Index.new(move out)
 }
 
 /// Completes at the `|` in `src`.
@@ -62,20 +77,20 @@ fn has(all: Vec<str>, want: str) -> bool { all.contains(want) }
 
 test "source symbols get full paths, docs and signatures without bodies" {
     let all = sample()
-    let total = all[lookup(all, "shop.cart.Line.total") ?? 99]
+    let total = all.list[lookup(all, "shop.cart.Line.total") ?? 99]
     assert total.sig == "fn Line.total(l: Line, tax: u64) -> u64 needs { Rates } fails { Bad }"
     assert total.doc == "Totals a line."
-    assert (lookup(all, "shop.cart.Rates.current") ?? 99) < all.len()
-    let item = all[lookup(all, "shop.cart.Item") ?? 99]
+    assert (lookup(all, "shop.cart.Rates.current") ?? 99) < all.list.len()
+    let item = all.list[lookup(all, "shop.cart.Item") ?? 99]
     assert item.sig == "struct Item { pub name: str, priv price: u64, }"
 }
 
 test "fields and variants" {
     let all = sample()
-    assert fields_of(all[lookup(all, "shop.cart.Item") ?? 99].sig, true) == [("name", "str"), ("price", "u64")]
+    assert fields_of(all.list[lookup(all, "shop.cart.Item") ?? 99].sig, true) == [("name", "str"), ("price", "u64")]
     assert fields_of("struct A { priv raw: Vec<u8> priv at: u64 }", true) == [("raw", "Vec"), ("at", "u64")]
     assert fields_of("struct A { priv raw: u8, pub at: u64 }", false) == [("at", "u64")]
-    assert variants_of(all[lookup(all, "shop.cart.State") ?? 99].sig) == ["Open", "Paid", "Void"]
+    assert variants_of(all.list[lookup(all, "shop.cart.State") ?? 99].sig) == ["Open", "Paid", "Void"]
 }
 
 test "parameters keep nested brackets together" {
@@ -97,7 +112,7 @@ test "receivers: parameters, constructors, literals and nested fields" {
     assert has(labels("namespace a\nfn f() {\n    let b = std.bytes.Bytes.new()\n    b.|\n}"), "push_byte")
     assert has(labels("namespace a\nfn f() {\n    let s = \"x\"\n    s.|\n}"), "trim")
     assert !has(labels("namespace a\nfn f(b: std.bytes.Bytes) { b.| }"), "raw")
-    assert labels("namespace a\nfn f() {\n    let v = []\n    v.|\n}") == ["push"]
+    assert labels("namespace a\nfn f() {\n    let v = []\n    v.|\n}")[0] == "push"
 }
 
 test "nothing is offered in text, comments or after an unknown receiver" {
@@ -130,8 +145,7 @@ fn marked(src: str) -> str { marked_at(src, "|") }
 fn marked_at(src: str, cursor: str) -> str {
     let at = src.find(cursor) ?? 0
     let text = "${src[0..at]}${src[at + 1..src.len()]}"
-    let index = sample()
-    read_source(text, "/p/here.blood", mut index)
+    let index = sample_with(text)
     let files: Map<str, str> = Map.new()
     files.insert("/p/cart.blood", SHOP.clone())
     files.insert("/p/here.blood", text.clone())
@@ -225,8 +239,7 @@ test "scopes survive brackets that don't match" {
 fn renamed(src: str, name: str) -> str {
     let at = src.find("|") ?? 0
     let text = "${src[0..at]}${src[at + 1..src.len()]}"
-    let index = sample()
-    read_source(text, "/p/here.blood", mut index)
+    let index = sample_with(text)
     let edits = rename(index, text, at, name) catch { Refused { why } => { return why } }
     apply(text, edits)
 }
@@ -367,4 +380,79 @@ test "bad framing ends the session instead of trapping" {
         std.sys.Stdio.Capture.feed_text("Content-Length: nope\r\n\r\n{}")
         assert serve()? == 1
     }
+}
+
+/// Completes at the `|` inside a function that has an order's lines, by number and in a list.
+fn inside(body: str) -> Vec<str> {
+    labels("namespace shop.cart\nfn f(lines: Vec<Line>, by: Map<str, Line>, state: State) {\n$body\n}")
+}
+
+test "a for loop gives its names the element's type" {
+    assert has(inside("for l in lines { l.| }"), "qty")
+    assert has(inside("for l in lines { l.item.| }"), "name")
+    assert has(inside("for (key, l) in by.entries() { l.| }"), "qty")
+    assert has(inside("for (key, l) in by.entries() { key.| }"), "trim")
+    assert has(inside("for (a, (b, c)) in lines.zip(by.entries()) { c.| }"), "qty")
+    assert has(inside("let all = [l.item.| for l in lines]"), "name")
+    assert inside("for x in nobody_knows() { x.| }").is_empty()
+}
+
+test "a pattern gives its names the type of the part they stand for" {
+    assert has(inside("match lines.first() {\n.Some(l) => l.|\n.None => {}\n}"), "qty")
+    assert has(inside("if lines.first() is .Some(l) { l.| }"), "qty")
+    assert has(inside("if lines.first() is .Some(l) && l.| > 2 { }"), "qty")
+    assert has(inside("if lines.first() is .Some(Line { item, .. }) { item.| }"), "name")
+    assert has(inside("if lines.first() is .Some(Line { item: thing, .. }) { thing.| }"), "name")
+    assert has(inside("match try lines.take_at(1) {\n.Ok(l) => { l.| }\n.Err(_) => {}\n}"), "qty")
+    // What an `Err` holds isn't worked out.
+    assert inside("match try lines.take_at(1) {\n.Ok(_) => {}\n.Err(e) => { e.| }\n}").is_empty()
+    assert has(inside("let (a, b) = (lines, state)\na.|"), "push")
+}
+
+test "types follow calls, fields, indexes and what unwraps" {
+    assert has(inside("lines[0].|"), "qty")
+    assert has(inside("lines[0].item.|"), "name")
+    assert has(inside("lines[0..2].|"), "swap")
+    assert !has(inside("lines[0..2].|"), "push")
+    assert has(inside("lines.first().|"), "is_some")
+    assert has(inside("lines.first()?.|"), "qty")
+    assert has(inside("lines.take_at(1)?.item.|"), "name")
+    assert has(inside("let l = lines.first() ?? { return }\nl.|"), "qty")
+    assert has(inside("Line.new(1).item.|"), "name")
+    assert has(inside("Line.new(1)\n    .item\n    .|"), "name")
+    assert has(inside("let a = if true { Line.new(1) } else { Line.new(2) }\na.|"), "qty")
+    // A call that can fail has no value until that is dealt with.
+    assert !has(inside("lines.take_at(1).|"), "qty")
+    // A comparison isn't the type of its left side.
+    assert !has(inside("let a = lines == lines\na.|"), "push")
+    // A pattern's brace isn't the body of the `if`.
+    assert !has(inside("let a = if state is .Paid { at: 1 } && true { 1 } else { 0 }\na.|"), "qty")
+}
+
+test "arrays keep their size, and are used like slices" {
+    let src = "namespace a\nstruct Key { raw: [shop.cart.Line; 4] }\nfn f(k: Key) { k.raw[0].| }"
+    let at = src.find("|") ?? 0
+    let text = src.replace("|", "")
+    let index = sample_with(text)
+    assert has([i.label.clone() for i in complete(index, text, at)], "qty")
+    assert struct_fields(index, "a.Key") == [("raw", "[shop.cart.Line; 4]")]
+}
+
+test "call help and references see through a chain" {
+    let h = call("namespace shop.cart\nfn f(lines: Vec<Line>) { lines[0].total(|) }") ?? { assert false; return }
+    assert h.label.starts_with("fn Line.total(")
+    let text = "namespace shop.cart\nfn f(lines: Vec<Line>) {\nfor l in lines { l.total(1) }\nlines[0].total(2)\n}"
+    let files: Map<str, str> = Map.new()
+    files.insert("/p/here.blood", text.clone())
+    assert references(sample_with(text), files, "/p/here.blood", (text.find("total(2") ?? 0) + 1).len() == 2
+}
+
+test "type parameters may stand one to a line" {
+    let all = sample_with("namespace a\npub fn run<\n    S,\n    T: std.Clone,\n>(\n    first: S,\n) -> T {\n}")
+    assert all.list[lookup(all, "a.run") ?? 0].sig.ends_with("( first: S, ) -> T")
+}
+
+test "code quoted in a long string declares nothing" {
+    let all = sample_with("namespace a\nconst SAMPLE: str = \"\"\"\nfn quoted() -> u8\n\"\"\"\nfn real() {}")
+    assert lookup(all, "a.quoted").is_none() && lookup(all, "a.real").is_some()
 }

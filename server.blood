@@ -2,16 +2,16 @@
 namespace auga
 
 /// What was read from disk: every known declaration, and the text of the project's own files by path.
-pub struct Project { pub index: Vec<Symbol>, pub files: Map<str, str> }
+pub struct Project { pub index: Index, pub files: Map<str, str> }
 
 pub struct State {
-    pub index: Vec<Symbol>,
+    pub index: Index,
     pub files: Map<str, str>,
     pub docs: Map<str, str>,
     pub stopping: bool,
 }
 
-pub fn State.new() -> State { State { index: [], files: Map.new(), docs: Map.new(), stopping: false } }
+pub fn State.new() -> State { State { index: Index.new([]), files: Map.new(), docs: Map.new(), stopping: false } }
 
 const INVALID_REQUEST: i64 = -32600
 const NOT_FOUND: i64 = -32601
@@ -218,8 +218,9 @@ fn rename_edits(state: State, params: std.json.Value) -> std.json.Value fails { 
 /// Replaces what the index knows about one file with what the editor shows.
 fn refresh(mut state: State, uri: str, src: str) {
     let path = path_of(uri)
-    state.index.retain { s => s.origin != path }
-    read_source(src, path, mut state.index)
+    let list = [s.clone() for s in state.index.list if s.origin != path]
+    read_source(src, path, mut list)
+    state.index = Index.new(move list)
     if !path.is_empty() { state.files.insert(path, src.clone()) }
     state.docs.insert(uri.clone(), src.clone())
 }

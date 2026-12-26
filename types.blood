@@ -1,0 +1,383 @@
+/// Types as text with full paths, such as `std.Vec<shop.cart.Line>`, read from declarations.
+///
+/// `_` stands for a part we don't know, and "" for a type of which we know nothing.
+namespace auga
+
+/// Every known declaration, and where each path is in the list.
+pub struct Index { pub list: Vec<Symbol>, at: Map<str, u64> }
+
+pub fn Index.new(move list: Vec<Symbol>) -> Index {
+    let at: Map<str, u64> = Map.new()
+    // Files listed later win, so open buffers go last.
+    for i in 0..list.len() { at.insert(list[i].path.clone(), i) }
+    Index { list, at }
+}
+
+const SCALARS: str = "str bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64"
+
+fn is_scalar(name: str) -> bool {
+    for s in SCALARS.split(" ") { if s == name { return true } }
+    false
+}
+
+/// Whether nothing in `ty` is missing.
+pub fn is_whole(ty: str) -> bool { !ty.is_empty() && !ty.contains("_>") && !ty.contains("_,") && !ty.contains("_)") && !ty.contains("_]") && ty != "_" }
+
+/// `std.Vec` for `std.Vec<u8>`, `[` for a slice and `(` for a tuple.
+fn head_of(ty: str) -> str {
+    if ty.starts_with("[") { return "[" }
+    if ty.starts_with("(") { return "(" }
+    let end = ty.find("<") ?? { return ty.clone() }
+    ty[0..end].clone()
+}
+
+/// `K` and `V` for `std.Map<K, V>`; the parts of a tuple; the element of a slice.
+fn args_of(ty: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < ty.len() && ty.byte(i) != '<' && ty.byte(i) != '(' && ty.byte(i) != '[' { i += 1 }
+    i += 1
+    let from = i
+    let depth: u64 = 0
+    while i < ty.len() {
+        let b = ty.byte(i)
+        if b == '<' || b == '(' || b == '[' { depth += 1 }
+        // The size of an array isn't a type.
+        if b == ';' && depth == 0 {
+            out.push(ty[from..i].trim())
+            break
+        }
+        if (b == ',' && depth == 0) || ((b == '>' || b == ')' || b == ']') && depth == 0) {
+            let one = ty[from..i].trim()
+            if !one.is_empty() { out.push(move one) }
+            from = i + 1
+            if b != ',' { break }
+        } else if b == '>' || b == ')' || b == ']' {
+            depth -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn arg_of(ty: str, i: u64) -> str {
+    let all = args_of(ty)
+    if i < all.len() { all[i].clone() } else { "" }
+}
+
+fn with_args(path: str, args: Vec<str>) -> str {
+    if args.is_empty() { return path.clone() }
+    let out = "$path<"
+    for i in 0..args.len() {
+        if i > 0 { out.push(", ") }
+        out.push(if args[i].is_empty() { "_" } else { args[i] })
+    }
+    out.push(">")
+    out
+}
+
+/// Reads types out of tokens. Words in `names` are type parameters, written `'T` in the result.
+struct TypeReader { src: str, list: Vec<Token>, space: str, names: Vec<str>, at: u64 }
+
+fn TypeReader.of(src: str, space: str) -> TypeReader { TypeReader { src: src.clone(), list: tokens(src), space: space.clone(), names: [], at: 0 } }
+
+fn TypeReader.token(r: TypeReader, i: u64) -> Token { token_in(r.list, i) }
+
+fn TypeReader.sees(r: TypeReader, byte: u8) -> bool { is_mark(r.token(r.at), byte) }
+
+fn number_at(r: TypeReader, i: u64) -> str { r.src[r.list[i].from..r.list[i].to].clone() }
+
+fn TypeReader.word(r: TypeReader) -> str {
+    let t = r.token(r.at)
+    r.src[t.from..t.to].clone()
+}
+
+const MAX_NESTING: u64 = 24
+
+/// The type at the reader's place, which moves past it.
+fn TypeReader.read(mut r: TypeReader, index: Index, depth: u64) -> str {
+    while one_of(r.src, r.token(r.at), "view mut move") || r.sees('?') { r.at += 1 }
+    let ty = r.read_plain(index, depth)
+    // `T -> bool` is a function.
+    if r.token(r.at).tok != .Arrow || depth > MAX_NESTING { return ty }
+    r.at += 1
+    let _ = r.read(index, depth + 1)
+    "_"
+}
+
+fn TypeReader.read_plain(mut r: TypeReader, index: Index, depth: u64) -> str {
+    let start = r.at
+    let t = r.token(start)
+    if depth > MAX_NESTING { return "_" }
+    if is_mark(t, '[') {
+        r.at += 1
+        let of = r.read(index, depth + 1)
+        let size = if !r.sees(';') { "" } else if r.token(r.at + 1).tok == .Number { "; ${number_at(r, r.at + 1)}" } else { "; _" }
+        r.at = bracket_end(r.list, start)
+        return "[$of$size]"
+    }
+    if is_mark(t, '(') {
+        let parts = r.read_list(index, ')', depth)
+        r.at = bracket_end(r.list, start)
+        if parts.len() == 1 { return parts[0].clone() }
+        let out = "("
+        for i in 0..parts.len() {
+            if i > 0 { out.push(", ") }
+            out.push(parts[i])
+        }
+        out.push(")")
+        return out
+    }
+    if is_mark(t, '|') {
+        r.at += 1
+        while r.at < r.list.len() && !r.sees('|') { r.at += 1 }
+        r.at += 1
+        return "_"
+    }
+    if t.tok == .Op && t.byte == '|' { r.at += 1; return "_" }
+    if t.tok != .Name { return "_" }
+    if spells(r.src, t, "fn") {
+        r.at += 1
+        if r.sees('(') { r.at = bracket_end(r.list, r.at) }
+        return "_"
+    }
+    let path = r.word()
+    r.at += 1
+    while r.sees('.') && r.token(r.at + 1).tok == .Name {
+        r.at += 1
+        path.push(".")
+        path.push(r.word())
+        r.at += 1
+    }
+    let args: Vec<str> = []
+    if r.sees('<') { args = r.read_list(index, '>', depth) }
+    if r.names.contains(path) { return "'$path" }
+    if is_scalar(path) { return path }
+    let at = resolve(index, r.space, path) ?? { return "_" }
+    let kind = index.list[at].kind
+    if kind == .Fn || kind == .Const || kind == .Service || kind == .Layer { return "_" }
+    with_args(index.list[at].path, args)
+}
+
+/// The types between the bracket at the reader's place and `close`.
+fn TypeReader.read_list(mut r: TypeReader, index: Index, close: u8, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    r.at += 1
+    while r.at < r.list.len() && !r.sees(close) {
+        let before = r.at
+        out.push(r.read(index, depth + 1))
+        // A const argument, or something we don't read.
+        while r.at < r.list.len() && !r.sees(',') && !r.sees(close) {
+            let t = r.token(r.at)
+            if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { r.at = bracket_end(r.list, r.at) } else { r.at += 1 }
+        }
+        if r.sees(',') { r.at += 1 }
+        if r.at == before { break }
+    }
+    r.at += 1
+    out
+}
+
+/// Moves to the name in a declaration and past it and its type parameters, which go into `names`.
+fn TypeReader.skip_head(mut r: TypeReader) {
+    while r.at < r.list.len() && !(r.token(r.at).tok == .Name && kind_of(r.word()) is .Some(_)) { r.at += 1 }
+    r.at += 2
+    while r.sees('.') { r.at += 2 }
+    if !r.sees('<') { return }
+    let depth: u64 = 0
+    while r.at < r.list.len() {
+        let last = r.token(r.at - 1)
+        if r.sees('<') { depth += 1 }
+        if r.sees('>') { depth -= 1 }
+        if depth == 1 && r.token(r.at).tok == .Name && (is_mark(last, '<') || is_mark(last, ',')) { r.names.push(r.word()) }
+        r.at += 1
+        if depth == 0 { break }
+    }
+}
+
+/// `(name, type)` for each field in the braces at the reader's place.
+fn TypeReader.read_fields(mut r: TypeReader, index: Index) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let end = bracket_end(r.list, r.at)
+    r.at += 1
+    while r.at + 1 < end {
+        let t = r.token(r.at)
+        if t.tok == .Name && is_mark(r.token(r.at + 1), ':') {
+            let name = r.word()
+            r.at += 2
+            out.push((name, r.read(index, 0)))
+            continue
+        }
+        r.at = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(r.list, r.at) } else { r.at + 1 }
+    }
+    out
+}
+
+/// Whether a call can fail; `Maybe` when that is up to a closure it is given.
+@derive(Copy, Eq)
+enum Failing { No, Maybe, Yes }
+
+struct Signature { names: Vec<str>, params: Vec<str>, gives: str, fails: Failing }
+
+fn signature_of(index: Index, s: Symbol) -> Signature {
+    let r = TypeReader.of(s.sig, parent_of(s.path))
+    r.skip_head()
+    let params: Vec<str> = []
+    if r.sees('(') {
+        let end = bracket_end(r.list, r.at)
+        r.at += 1
+        while r.at + 1 < end {
+            while r.at < end && !is_mark(r.token(r.at - 1), ':') { r.at += 1 }
+            if r.at >= end { break }
+            params.push(r.read(index, 0))
+            while r.at < end && !r.sees(',') {
+                let t = r.token(r.at)
+                r.at = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(r.list, r.at) } else { r.at + 1 }
+            }
+            r.at += 1
+        }
+        r.at = end
+    }
+    let gives = "()"
+    if r.token(r.at).tok == .Arrow {
+        r.at += 1
+        gives = r.read(index, 0)
+    }
+    let fails: Failing = .No
+    while r.at < r.list.len() {
+        if spells(r.src, r.token(r.at), "fails") {
+            r.at += 1
+            fails = if r.names.contains(r.word()) { .Maybe } else { .Yes }
+        }
+        r.at += 1
+    }
+    Signature { names: r.names.clone(), params, gives, fails }
+}
+
+/// The type of a constant.
+fn const_type(index: Index, s: Symbol) -> str {
+    let r = TypeReader.of(s.sig, parent_of(s.path))
+    while r.at < r.list.len() && !r.sees(':') { r.at += 1 }
+    r.at += 1
+    r.read(index, 0)
+}
+
+/// The type parameters of a struct or enum.
+fn names_of(s: Symbol) -> Vec<str> {
+    let r = TypeReader.of(s.sig, "")
+    r.skip_head()
+    r.names.clone()
+}
+
+/// A struct or enum with nothing known about its type parameters.
+fn bare_type(s: Symbol) -> str { with_args(s.path, ["_" for _n in names_of(s)]) }
+
+/// The fields of struct type `ty`, with its type arguments filled in.
+fn struct_fields(index: Index, ty: str) -> Vec<(str, str)> {
+    let at = lookup(index, head_of(ty)) ?? { return [] }
+    let s = index.list[at].clone()
+    if s.kind != .Struct { return [] }
+    let r = TypeReader.of(s.sig, parent_of(s.path))
+    r.skip_head()
+    if !r.sees('{') { return [] }
+    let binds = bind_args(r.names, ty)
+    [(f.0.clone(), fill(f.1, binds)) for f in r.read_fields(index)]
+}
+
+/// What `variant` of enum type `ty` holds. Unnamed parts are called "0", "1" and so on.
+fn variant_fields(index: Index, ty: str, variant: str) -> Vec<(str, str)> {
+    let at = lookup(index, head_of(ty)) ?? { return [] }
+    let s = index.list[at].clone()
+    if s.kind != .Enum { return [] }
+    let r = TypeReader.of(s.sig, parent_of(s.path))
+    r.skip_head()
+    let binds = bind_args(r.names, ty)
+    r.at += 1
+    while r.at < r.list.len() {
+        let t = r.token(r.at)
+        if spells(r.src, t, variant) {
+            r.at += 1
+            if r.sees('{') { return [(f.0.clone(), fill(f.1, binds)) for f in r.read_fields(index)] }
+            if !r.sees('(') { return [] }
+            let out: Vec<(str, str)> = []
+            for part in r.read_list(index, ')', 0) { out.push(("${out.len()}", fill(part, binds))) }
+            return out
+        }
+        r.at = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(r.list, r.at) } else { r.at + 1 }
+    }
+    []
+}
+
+fn bind_args(names: Vec<str>, ty: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let args = args_of(ty)
+    for i in 0..names.len() { if i < args.len() { out.insert(names[i].clone(), args[i].clone()) } }
+    out
+}
+
+/// `ty` with each `'T` replaced by what it is bound to, or `_`.
+fn fill(ty: str, binds: Map<str, str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < ty.len() {
+        if ty.byte(i) != '\'' { i += 1; continue }
+        out.push(ty[from..i])
+        let name = path_after(ty, i + 1)
+        out.push(binds.get_cloned(name) ?? "_")
+        i += 1 + name.len()
+        from = i
+    }
+    out.push(ty[from..ty.len()])
+    out
+}
+
+/// Whether a value of type `actual` fits a parameter of type `want`; learns what each `'T` is.
+fn fits(want: str, actual: str, mut binds: Map<str, str>) -> bool {
+    if want.starts_with("'") {
+        let name = want[1..want.len()].clone()
+        let known = binds.get_cloned(name) ?? "_"
+        if !is_whole(known) && !actual.is_empty() { binds.insert(name, actual.clone()) }
+        return true
+    }
+    if want == "_" || actual == "_" || actual.is_empty() || want == actual { return true }
+    let a = head_of(want)
+    let b = head_of(actual)
+    if a != b && !(a == "[" && b == "std.Vec") { return false }
+    let left = args_of(want)
+    let right = args_of(actual)
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() { if !fits(left[i], right[i], mut binds) { return false } }
+    true
+}
+
+/// Whether the function can be called with a dot on a value of type `ty`.
+fn takes(s: Signature, ty: str) -> bool {
+    if s.params.is_empty() || s.params[0] == "_" || s.params[0].starts_with("'") { return false }
+    // Only an array will do for an array.
+    if head_of(s.params[0]) == "[" && s.params[0].contains("; ") && !ty.contains("; ") { return false }
+    fits(s.params[0], ty, mut Map.new())
+}
+
+/// The function `name` that takes a value of type `ty` before the dot.
+fn method_of(index: Index, ty: str, name: str) -> Option<u64> {
+    for home in homes_of(ty) {
+        let at = lookup(index, join_path(home, name)) ?? { continue }
+        if index.list[at].kind != .Fn { continue }
+        if takes(signature_of(index, index.list[at]), ty) { return .Some(at) }
+    }
+    .None
+}
+
+/// Where the methods of `ty` are declared. `str` and other built-in types keep theirs in a `std` module.
+fn homes_of(ty: str) -> Vec<str> {
+    if !has_type(ty) { return [] }
+    let head = head_of(ty)
+    if head == "str" { return ["std.text"] }
+    if head == "(" { return [] }
+    if head == "[" { return if arg_of(ty, 0) == "u8" { ["std.slice", "std.bytes"] } else { ["std.slice"] } }
+    if is_scalar(head) { return ["std.$head"] }
+    [head]
+}
+
+fn has_type(ty: str) -> bool { !ty.is_empty() && !ty.starts_with("_") && !ty.starts_with("'") }
