@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/auga
+/auga
+/editors/zed/target/
+/editors/zed/grammars/
+/editors/zed/extension.wasm

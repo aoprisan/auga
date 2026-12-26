@@ -1,0 +1,21 @@
+id = "blood"
+name = "Blood"
+description = "Blood: highlighting, blood lsp, completion and call help, and run buttons on tests."
+version = "0.1.0"
+schema_version = 1
+authors = ["aoprisan"]
+repository = "https://github.com/aoprisan/auga"
+
+# The compiler's own server: errors, hover, go to definition, symbols, folding.
+[language_servers.blood]
+name = "Blood"
+languages = ["Blood"]
+
+# Ours, written in Blood: completion and call help.
+[language_servers.auga]
+name = "Auga"
+languages = ["Blood"]
+
+[grammars.blood]
+repository = "https://github.com/anomalyco/tree-sitter-blood"
+rev = "53868306130cb4039580b2d12bf9d57684f93ab8"

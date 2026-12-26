@@ -1,0 +1,61 @@
+/// `auga`: completion and call help for Blood, beside `blood lsp`. Speaks LSP on stdin and stdout.
+namespace auga
+
+const MAX_BODY: u64 = 64_000_000
+
+/// The length in a header block, or `None` when there isn't a usable one.
+pub fn content_length(headers: str) -> Option<u64> {
+    for line in headers.split("\r\n") {
+        let colon = line.find(":") ?? { continue }
+        if !std.bytes.eq_ignore_ascii_case(std.bytes.of_str(line), 0, colon, "content-length") { continue }
+        let n = std.num.parse_u64(line[colon + 1..line.len()].trim()) catch { _ => { return .None } }
+        return if n <= MAX_BODY { .Some(n) } else { .None }
+    }
+    .None
+}
+
+fn find_split(data: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < data.len() {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Serves until `exit` or end of input. Returns the exit status LSP asks for.
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let state = State.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let split = find_split(buf.view_of()) ?? {
+            if std.sys.Stdio.read_in(mut buf)? == 0 { return 1 }
+            continue
+        }
+        let size = content_length(buf.to_str_range(0, split)?) ?? {
+            std.sys.Stdio.eprintln("auga: bad Content-Length")
+            return 1
+        }
+        let from = split + 4
+        while buf.len() < from + size {
+            if std.sys.Stdio.read_in(mut buf)? == 0 { return 1 }
+        }
+        let body = buf.to_str_range(from, from + size)?
+        buf.consume(from + size)
+        if body.contains("\"exit\"") {
+            let message = std.json.Value.parse(body) catch { _ => .Null }
+            if str_at(message, "method") == "exit" { return if state.stopping { 0 } else { 1 } }
+        }
+        let answer = handle(mut state, body) { root => load(root) } ?? { continue }
+        std.sys.Stdio.write_out("Content-Length: ${answer.len()}\r\n\r\n$answer")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        serve() catch {
+            std.sys.IoError { .. } => 1
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("auga: message was not UTF-8"); 1 }
+        }
+    }
+}

@@ -1,0 +1,184 @@
+namespace auga
+
+const SHOP: str = """
+namespace shop.cart
+
+/// One line of an order.
+pub struct Line { pub qty: u64, pub item: Item }
+
+pub struct Item {
+    pub name: str,
+    priv price: u64,
+}
+
+pub enum State { Open, Paid { at: u64 }, Void(u8) }
+
+/// Totals a line.
+pub fn Line.total(l: Line, tax: u64) -> u64 needs { Rates } fails { Bad } {
+    l.qty * tax
+}
+
+pub fn Line.new(qty: u64) -> Line { Line { qty } }
+
+pub service Rates {
+    fn current(day: u64) -> u64
+}
+
+priv fn helper(a: Map<str, u64>, b: u64) -> u64 { b }
+"""
+
+const STD: str = """
+fn std.text.trim(s: str) -> str
+fn std.text.join(xs: Vec<str>, sep: str) -> str
+struct std.bytes.Bytes { priv raw: Vec<u8> }
+fn std.bytes.Bytes.new() -> Bytes
+fn std.bytes.Bytes.push_byte(mut b: Bytes, x: u8)
+fn std.Vec.push<T>(mut v: Vec<T>, move x: T)
+impl std.Eq for std.bytes.Bytes
+"""
+
+fn sample() -> Vec<Symbol> {
+    let out: Vec<Symbol> = []
+    read_sig(STD, "std", mut out)
+    read_source(SHOP, "/p/cart.blood", mut out)
+    out
+}
+
+/// Completes at the `|` in `src`.
+fn labels(src: str) -> Vec<str> {
+    let at = src.find("|") ?? 0
+    let text = src.replace("|", "")
+    let out: Vec<str> = []
+    for i in complete(sample(), text, at) { out.push(i.label.clone()) }
+    out
+}
+
+fn call(src: str) -> Option<Help> {
+    let at = src.find("|") ?? 0
+    help(sample(), src.replace("|", ""), at)
+}
+
+fn has(all: Vec<str>, want: str) -> bool { all.contains(want) }
+
+test "source symbols get full paths, docs and signatures without bodies" {
+    let all = sample()
+    let total = all[lookup(all, "shop.cart.Line.total") ?? 99]
+    assert total.sig == "fn Line.total(l: Line, tax: u64) -> u64 needs { Rates } fails { Bad }"
+    assert total.doc == "Totals a line."
+    assert (lookup(all, "shop.cart.Rates.current") ?? 99) < all.len()
+    let item = all[lookup(all, "shop.cart.Item") ?? 99]
+    assert item.sig == "struct Item { pub name: str, priv price: u64, }"
+}
+
+test "fields and variants" {
+    let all = sample()
+    assert fields_of(all[lookup(all, "shop.cart.Item") ?? 99].sig, true) == [("name", "str"), ("price", "u64")]
+    assert fields_of("struct A { priv raw: Vec<u8> priv at: u64 }", true) == [("raw", "Vec"), ("at", "u64")]
+    assert fields_of("struct A { priv raw: u8, pub at: u64 }", false) == [("at", "u64")]
+    assert variants_of(all[lookup(all, "shop.cart.State") ?? 99].sig) == ["Open", "Paid", "Void"]
+}
+
+test "parameters keep nested brackets together" {
+    assert params_of("fn f(a: Map<str, u64>, b: (u8, u8) -> bool, mut c: [u8]) -> u64") == ["a: Map<str, u64>", "b: (u8, u8) -> bool", "mut c: [u8]"]
+    assert params_of("fn f()").is_empty()
+}
+
+test "module paths" {
+    assert labels("namespace a\nfn f() { std.text.j| }") == ["trim", "join"]
+    assert has(labels("namespace a\nfn f() { std.| }"), "text")
+    assert has(labels("namespace shop.cart\nfn f() { State.| }"), "Paid")
+    assert has(labels("namespace shop.cart\nfn f() { Line.| }"), "new")
+}
+
+test "receivers: parameters, constructors, literals and nested fields" {
+    assert labels("namespace shop.cart\nfn f(l: Line) { l.| }") == ["qty", "item", "total"]
+    assert labels("namespace shop.cart\nfn f(l: Line) { l.item.| }") == ["name", "price"]
+    assert labels("namespace shop.cart\nfn f(l: Line) { l.item.name.| }") == ["trim"]
+    assert has(labels("namespace a\nfn f() {\n    let b = std.bytes.Bytes.new()\n    b.|\n}"), "push_byte")
+    assert has(labels("namespace a\nfn f() {\n    let s = \"x\"\n    s.|\n}"), "trim")
+    assert !has(labels("namespace a\nfn f(b: std.bytes.Bytes) { b.| }"), "raw")
+    assert labels("namespace a\nfn f() {\n    let v = []\n    v.|\n}") == ["push"]
+}
+
+test "nothing is offered in text, comments or after an unknown receiver" {
+    assert labels("namespace a\nfn f() { let s = \"std.| }").is_empty()
+    assert labels("namespace a\n// std.|").is_empty()
+    assert labels("namespace a\nfn f() { mystery.| }").is_empty()
+    assert labels("namespace a\nfn f() { g(1).| }").is_empty()
+    assert has(labels("namespace a\nfn f() { let s = \"$${std.|"), "text")
+}
+
+test "bare words: locals, own namespace and keywords, without other functions' locals" {
+    let all = labels("namespace shop.cart\nfn g(other: u64) {}\nfn f(mine: u64) {\n    let near = 1\n    |\n}")
+    assert has(all, "mine") && has(all, "near") && has(all, "helper") && has(all, "provide") && has(all, "std")
+    assert !has(all, "other")
+}
+
+test "call help counts arguments, and skips the receiver of a method call" {
+    let plain = call("namespace shop.cart\nfn f() { helper(x, |") ?? { assert false; return }
+    assert plain.active == 1 && plain.params.len() == 2
+    let method = call("namespace shop.cart\nfn f(l: Line) { l.total(|") ?? { assert false; return }
+    assert method.active == 1 && method.params[1] == "tax: u64"
+    let nested = call("namespace shop.cart\nfn f() { helper(\"a,(b\", g[1, 2], |") ?? { assert false; return }
+    assert nested.active == 2
+    assert call("namespace shop.cart\nfn helper(|") is .None
+}
+
+test "columns are UTF-16 units" {
+    let src = "a\nă😀x"
+    assert offset(src, 1, 0) == 2
+    assert offset(src, 1, 1) == 4
+    assert offset(src, 1, 3) == 8
+    assert offset(src, 1, 99) == src.len()
+    assert offset(src, 9, 0) == src.len()
+}
+
+test "paths come out of file URIs" {
+    assert path_of("file:///a%20b/c.blood") == "/a b/c.blood"
+    assert path_of("untitled:1") == ""
+}
+
+test "project load reads the pinned toolchain, own source and named packages only" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Fs.make_dir_all("/h/.blood/toolchains/v1.2.3/share/skill")?
+        std.sys.Fs.make_dir_all("/p/.blood")?
+        std.sys.write_text("/h/.blood/toolchains/v1.2.3/share/skill/std.sig", STD)?
+        std.sys.write_text("/h/.blood/toolchains/v1.2.3/share/skill/pkg.sig", "fn csv.parse(s: str)\nfn pdf.open()\n")?
+        std.sys.write_text("/p/package.blood", "Package {\n name: \"shop\"\n toolchain: \"1.2.3\"\n deps: [Dep { name: \"csv\" }]\n}")?
+        std.sys.write_text("/p/cart.blood", SHOP)?
+        std.sys.write_text("/p/.blood/hidden.blood", "namespace hidden\npub fn no() {}")?
+        let all = load("/p")
+        assert lookup(all, "std.text.trim").is_some()
+        assert lookup(all, "csv.parse").is_some()
+        assert lookup(all, "pdf.open").is_none()
+        assert lookup(all, "shop.cart.Line").is_some()
+        assert lookup(all, "hidden.no").is_none()
+    }
+}
+
+fn frame(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }
+
+test "a whole session over stdio" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let input = frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///p\"}}")
+        input.push(frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\",\"text\":\"namespace a\\npub fn twice(n: u64) -> u64 { twi }\"}}}"))
+        input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":1,\"character\":34}}}"))
+        input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"textDocument/hover\"}"))
+        input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
+        input.push(frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
+        std.sys.Stdio.Capture.feed_text(input)
+        assert serve()? == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("completionProvider")
+        assert out.contains("fn twice(n: u64) -> u64")
+        assert out.contains("\"id\":\"x\"") && out.contains("-32601")
+    }
+}
+
+test "bad framing ends the session instead of trapping" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("Content-Length: nope\r\n\r\n{}")
+        assert serve()? == 1
+    }
+}

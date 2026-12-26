@@ -1,0 +1,133 @@
+/// Finds where a cursor sits in Blood source: inside text, a comment, or nested brackets.
+namespace auga
+
+pub const QUOTE: u8 = 34
+pub const DOT: u8 = 46
+
+@derive(Copy, Eq, Show)
+pub enum Place { Code, Text, Comment }
+
+/// One bracket that is still open at the cursor, and the commas seen directly inside it.
+@derive(Copy, Eq, Show)
+pub struct Open { pub byte: u8, pub at: u64, pub commas: u64 }
+
+pub struct Cursor { pub place: Place, pub open: Vec<Open> }
+
+pub fn is_ident(b: u8) -> bool {
+    b == '_' || b == '#' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128
+}
+
+pub fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+fn at_triple(src: str, i: u64, end: u64) -> bool {
+    i + 2 < end && src.byte(i) == QUOTE && src.byte(i + 1) == QUOTE && src.byte(i + 2) == QUOTE
+}
+
+/// Reads `src` up to `end`, skipping comments and text but following `${..}` back into code.
+pub fn locate(src: str, end: u64) -> Cursor {
+    let stop = std.num.min(end, src.len())
+    let open: Vec<Open> = []
+    // Each entry is the text we will return to when its `${` closes: true for a `"""` block.
+    let resume: Vec<bool> = []
+    let holes: Vec<u64> = []
+    let i: u64 = 0
+    let text = false
+    let block = false
+    while i < stop {
+        let b = src.byte(i)
+        if text {
+            if !block && b == '\\' { i += 2; continue }
+            if b == '$' && i + 1 < stop && src.byte(i + 1) == '$' { i += 2; continue }
+            if b == '$' && i + 1 < stop && src.byte(i + 1) == '{' {
+                resume.push(block)
+                holes.push(open.len())
+                open.push(Open { byte: '{', at: i + 1, commas: 0 })
+                text = false
+                i += 2
+                continue
+            }
+            if block && at_triple(src, i, stop) { text = false; i += 3; continue }
+            if !block && (b == QUOTE || b == '\n') { text = false }
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < stop && src.byte(i + 1) == '/' {
+            while i < stop && src.byte(i) != '\n' { i += 1 }
+            if i >= stop { return Cursor { place: .Comment, open } }
+            continue
+        }
+        if b == 'r' && (i == 0 || !is_ident(src.byte(i - 1))) {
+            let hashes: u64 = 0
+            while i + 1 + hashes < stop && src.byte(i + 1 + hashes) == '#' { hashes += 1 }
+            let q = i + 1 + hashes
+            if q < stop && src.byte(q) == QUOTE {
+                let close = "\""
+                for _h in 0..hashes { close.push("#") }
+                let found = src.find_from(close, q + 1) ?? stop
+                if found + close.len() > stop { return Cursor { place: .Text, open } }
+                i = found + close.len()
+                continue
+            }
+        }
+        if b == QUOTE {
+            block = at_triple(src, i, stop)
+            text = true
+            i += if block { 3 } else { 1 }
+            continue
+        }
+        if b == '\'' {
+            i += if i + 1 < stop && src.byte(i + 1) == '\\' { 4 } else { 3 }
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            open.push(Open { byte: b, at: i, commas: 0 })
+        } else if b == ')' || b == ']' || b == '}' {
+            let _ = open.pop() ?? Open { byte: b, at: i, commas: 0 }
+            if holes.len() > 0 && open.len() <= holes[holes.len() - 1] {
+                let _ = holes.pop() ?? 0
+                block = resume.pop() ?? false
+                text = true
+            }
+        } else if b == ',' && open.len() > 0 {
+            let last = open.len() - 1
+            let top = open[last]
+            open[last] = Open { byte: top.byte, at: top.at, commas: top.commas + 1 }
+        }
+        i += 1
+    }
+    Cursor { place: if text { Place.Text } else { Place.Code }, open }
+}
+
+/// Turns an LSP position (UTF-16 columns) into a byte offset, clamped to the line's end.
+pub fn offset(src: str, line: u64, column: u64) -> u64 {
+    let i: u64 = 0
+    let row: u64 = 0
+    while row < line {
+        let nl = src.find_from("\n", i) ?? { return src.len() }
+        i = nl + 1
+        row += 1
+    }
+    let units: u64 = 0
+    while i < src.len() && src.byte(i) != '\n' && units < column {
+        let b = src.byte(i)
+        let width: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        units += if width == 4 { 2 } else { 1 }
+        i += width
+    }
+    std.num.min(i, src.len())
+}
+
+/// The dotted path that ends at `end`, such as `std.text.jo`.
+pub fn path_before(src: str, end: u64) -> str {
+    let i = end
+    while i > 0 && (is_ident(src.byte(i - 1)) || src.byte(i - 1) == DOT) { i -= 1 }
+    src[i..end].clone()
+}
+
+/// The dotted path that starts at `from`, without a trailing dot.
+pub fn path_after(src: str, from: u64) -> str {
+    let i = from
+    while i < src.len() && (is_ident(src.byte(i)) || src.byte(i) == DOT) { i += 1 }
+    while i > from && src.byte(i - 1) == DOT { i -= 1 }
+    src[from..i].clone()
+}

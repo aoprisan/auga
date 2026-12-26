@@ -1,0 +1,182 @@
+/// The language server: JSON-RPC messages in, replies out, no I/O.
+namespace auga
+
+pub struct State {
+    pub index: Vec<Symbol>,
+    pub docs: Map<str, str>,
+    pub stopping: bool,
+}
+
+pub fn State.new() -> State { State { index: [], docs: Map.new(), stopping: false } }
+
+const INVALID_REQUEST: i64 = -32600
+const NOT_FOUND: i64 = -32601
+
+fn text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: move items.items } }
+
+/// Follows object keys, giving `Null` where one is missing.
+fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let here = v.clone()
+    for key in path.split(".") { here = here.get(key) ?? { return .Null } }
+    here
+}
+
+fn str_at(v: std.json.Value, path: str) -> str { at(v, path).as_str() ?? "" }
+
+fn u64_at(v: std.json.Value, path: str) -> u64 { at(v, path).as_u64() ?? 0 }
+
+/// `file:///a%20b` as a path; other schemes give "".
+pub fn path_of(uri: str) -> str {
+    let raw = uri.strip_prefix("file://") ?? { return "" }
+    let out = ""
+    std.enc.push_percent_decode(mut out, raw) catch { _ => { return "" } }
+    out
+}
+
+fn reply(id: std.json.Value, result: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("jsonrpc", text("2.0"))
+    o.push("id", id)
+    o.push("result", result)
+    std.json.ObjectBuilder.finish(move o).encode()
+}
+
+fn refuse(id: std.json.Value, code: i64, message: str) -> str {
+    let e = std.json.object()
+    e.push("code", std.json.Value.from_i64(code))
+    e.push("message", text(message))
+    let o = std.json.object()
+    o.push("jsonrpc", text("2.0"))
+    o.push("id", id)
+    o.push("error", std.json.ObjectBuilder.finish(move e))
+    std.json.ObjectBuilder.finish(move o).encode()
+}
+
+fn abilities() -> std.json.Value {
+    std.json.Value.parse("""
+{"capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},"completionProvider":{"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","]}},"serverInfo":{"name":"auga","version":"0.1.0"}}
+""") catch { _ => .Null }
+}
+
+fn lsp_kind(s: Sort) -> u64 {
+    match s {
+        .Method => 2
+        .Function => 3
+        .Field => 5
+        .Variable => 6
+        .Trait => 8
+        .Module => 9
+        .Enum => 13
+        .Keyword => 14
+        .Variant => 20
+        .Constant => 21
+        .Type => 22
+    }
+}
+
+/// Locals and fields first, then the project's names, with modules and keywords last.
+fn rank(s: Sort) -> str {
+    match s {
+        .Variable => "0"
+        .Field => "0"
+        .Variant => "0"
+        .Method => "1"
+        .Function => "2"
+        .Type => "2"
+        .Enum => "2"
+        .Trait => "2"
+        .Constant => "2"
+        .Keyword => "3"
+        .Module => "4"
+    }
+}
+
+fn completion(state: State, params: std.json.Value) -> std.json.Value {
+    let src = state.docs.get_cloned(str_at(params, "textDocument.uri")) ?? { return .Null }
+    let cursor = offset(src, u64_at(params, "position.line"), u64_at(params, "position.character"))
+    let items: Vec<std.json.Value> = []
+    for item in complete(state.index, src, cursor) {
+        let o = std.json.object()
+        o.push("label", text(item.label))
+        o.push("kind", number(lsp_kind(item.sort)))
+        o.push("sortText", text("${rank(item.sort)}${item.label}"))
+        if !item.detail.is_empty() { o.push("detail", text(item.detail)) }
+        if !item.doc.is_empty() { o.push("documentation", text(item.doc)) }
+        items.push(std.json.ObjectBuilder.finish(move o))
+    }
+    list(move items)
+}
+
+fn signature_help(state: State, params: std.json.Value) -> std.json.Value {
+    let src = state.docs.get_cloned(str_at(params, "textDocument.uri")) ?? { return .Null }
+    let cursor = offset(src, u64_at(params, "position.line"), u64_at(params, "position.character"))
+    let found = help(state.index, src, cursor) ?? { return .Null }
+    let names: Vec<std.json.Value> = []
+    for p in found.params {
+        let o = std.json.object()
+        o.push("label", text(p))
+        names.push(std.json.ObjectBuilder.finish(move o))
+    }
+    let sig = std.json.object()
+    sig.push("label", text(found.label))
+    if !found.doc.is_empty() { sig.push("documentation", text(found.doc)) }
+    sig.push("parameters", list(move names))
+    let o = std.json.object()
+    o.push("signatures", list([std.json.ObjectBuilder.finish(move sig)]))
+    o.push("activeSignature", number(0))
+    o.push("activeParameter", number(found.active))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+/// Replaces what the index knows about one file with what the editor shows.
+fn refresh(mut state: State, uri: str, src: str) {
+    let path = path_of(uri)
+    state.index.retain { s => s.origin != path }
+    read_source(src, path, mut state.index)
+    state.docs.insert(uri.clone(), src.clone())
+}
+
+/// Handles one message. `load` reads the project when the editor says where it is.
+pub fn handle(mut state: State, body: str, load: (str) -> Vec<Symbol>) -> Option<str> {
+    let message = std.json.Value.parse(body) catch { _ => { return .Some(refuse(.Null, -32700, "not JSON")) } }
+    let id = at(message, "id")
+    let method = str_at(message, "method")
+    let params = at(message, "params")
+    if method == "initialize" {
+        let root = path_of(str_at(params, "rootUri"))
+        state.index = load(root)
+        return .Some(reply(id, abilities()))
+    }
+    if method == "textDocument/didOpen" {
+        refresh(mut state, str_at(params, "textDocument.uri"), str_at(params, "textDocument.text"))
+        return .None
+    }
+    if method == "textDocument/didChange" {
+        // Full sync: the last change holds the whole file.
+        let changes = at(params, "contentChanges")
+        if changes.len() > 0 {
+            let last = changes.at(changes.len() - 1) ?? { return .None }
+            refresh(mut state, str_at(params, "textDocument.uri"), str_at(last, "text"))
+        }
+        return .None
+    }
+    if method == "textDocument/didClose" {
+        let _ = state.docs.remove(str_at(params, "textDocument.uri"))
+        return .None
+    }
+    if id.is_null() { return .None }
+    if state.stopping { return .Some(refuse(id, INVALID_REQUEST, "shutting down")) }
+    if method == "textDocument/completion" { return .Some(reply(id, completion(state, params))) }
+    if method == "textDocument/signatureHelp" { return .Some(reply(id, signature_help(state, params))) }
+    if method == "shutdown" {
+        state.stopping = true
+        return .Some(reply(id, .Null))
+    }
+    // A reply to something we never asked has an id but no method.
+    if method.is_empty() { return .None }
+    .Some(refuse(id, NOT_FOUND, "method not found: $method"))
+}

@@ -1,0 +1,8 @@
+[
+  { "label": "blood test: $ZED_CUSTOM_test_name", "command": "blood test \"$ZED_RELATIVE_FILE\" -k \"$ZED_CUSTOM_test_name\"", "tags": ["blood-test"] },
+  { "label": "blood test this file", "command": "blood test \"$ZED_RELATIVE_FILE\"" },
+  { "label": "blood test", "command": "blood test" },
+  { "label": "blood check", "command": "blood check --all-errors" },
+  { "label": "blood lint", "command": "blood lint" },
+  { "label": "blood run", "command": "blood run" }
+]

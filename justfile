@@ -1,0 +1,15 @@
+default: check
+
+# Everything that must pass before a commit
+check:
+    blood check --all-errors
+    blood test
+    cd editors/zed && cargo check
+
+build:
+    blood build -o auga
+
+# Puts `auga` where the Zed extension looks for it
+install: build
+    mkdir -p ~/.local/bin
+    install -m 755 auga ~/.local/bin/auga

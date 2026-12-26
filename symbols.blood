@@ -1,0 +1,176 @@
+/// The symbol index: one entry per declaration, read from `std.sig`, `pkg.sig` or source files.
+namespace auga
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Fn, Struct, Enum, Trait, Alias, Const, Service, Layer }
+
+@derive(Eq, Show)
+pub struct Symbol {
+    pub path: str,
+    pub kind: Kind,
+    pub sig: str,
+    pub doc: str,
+    pub origin: str,
+}
+
+pub fn Symbol.name(s: Symbol) -> str { last_segment(s.path) }
+
+pub fn last_segment(path: str) -> str {
+    let dot = path.rfind(".") ?? { return path.clone() }
+    path[dot + 1..path.len()].clone()
+}
+
+pub fn parent_of(path: str) -> str {
+    let dot = path.rfind(".") ?? { return "" }
+    path[0..dot].clone()
+}
+
+fn kind_of(word: str) -> Option<Kind> {
+    if word == "fn" { return .Some(.Fn) }
+    if word == "struct" { return .Some(.Struct) }
+    if word == "enum" { return .Some(.Enum) }
+    if word == "trait" { return .Some(.Trait) }
+    if word == "type" { return .Some(.Alias) }
+    if word == "const" { return .Some(.Const) }
+    if word == "service" { return .Some(.Service) }
+    if word == "layer" || word == "bundle" { return .Some(.Layer) }
+    .None
+}
+
+fn is_modifier(word: str) -> bool {
+    word == "pub" || word == "priv" || word == "linear" || word == "shareable" || word == "extern" || word == "default"
+}
+
+struct Head { kind: Kind, name: str, from: u64 }
+
+/// Reads `@derive(..) pub linear struct Name` and reports where the signature starts.
+fn head(line: str) -> Option<Head> {
+    let i: u64 = 0
+    let n = line.len()
+    let from: u64 = 0
+    loop {
+        while i < n && is_space(line.byte(i)) { i += 1 }
+        if i >= n { return .None }
+        if line.byte(i) == '@' {
+            while i < n && line.byte(i) != '(' && !is_space(line.byte(i)) { i += 1 }
+            if i < n && line.byte(i) == '(' {
+                i = (line.find_from(")", i) ?? { return .None }) + 1
+            }
+            continue
+        }
+        from = i
+        let word = path_after(line, i)
+        if word.is_empty() { return .None }
+        i += word.len()
+        if is_modifier(word) { continue }
+        let kind = kind_of(word) ?? { return .None }
+        while i < n && is_space(line.byte(i)) { i += 1 }
+        let name = path_after(line, i)
+        if name.is_empty() { return .None }
+        return .Some(Head { kind, name, from })
+    }
+}
+
+/// One declaration per line, with full paths: the format of the toolchain's `.sig` files.
+pub fn read_sig(text: str, origin: str, mut into: Vec<Symbol>) {
+    for line in text.lines() {
+        if line.starts_with("impl") { continue }
+        let h = head(line) ?? { continue }
+        let sig = line[h.from..line.len()].clone()
+        into.push(Symbol { path: h.name.clone(), kind: h.kind, sig, doc: "", origin: origin.clone() })
+    }
+}
+
+/// Adds the declarations in one source file.
+pub fn read_source(text: str, origin: str, mut into: Vec<Symbol>) {
+    let space = namespace_of(text)
+    let owner = ""
+    let doc = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line = text[at..end].clone()
+        let here = at
+        at = end + 1
+        let body = line.trim()
+        if body.starts_with("///") {
+            if !doc.is_empty() { doc.push("\n") }
+            doc.push(body[3..body.len()].trim())
+            continue
+        }
+        if body.is_empty() { doc = ""; continue }
+        let top = !is_space(line.byte(0))
+        if top && line.byte(0) == '}' { owner = "" }
+        let h = head(line) ?? {
+            if !body.starts_with("@") { doc = "" }
+            continue
+        }
+        if !top && (owner.is_empty() || h.kind != .Fn) { doc = ""; continue }
+        let path = if top { join_path(space, h.name) } else { join_path(owner, h.name) }
+        if top {
+            owner = if (h.kind == .Service || h.kind == .Trait) && !body.ends_with("}") { path.clone() } else { "" }
+        }
+        let sig = signature(text, here + h.from, h.kind)
+        into.push(Symbol { path, kind: h.kind, sig, doc: doc.clone(), origin: origin.clone() })
+        doc = ""
+    }
+}
+
+pub fn join_path(space: str, name: str) -> str {
+    if space.is_empty() { name.clone() } else { "${space}.${name}" }
+}
+
+pub fn namespace_of(text: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("namespace ") {
+            let i: u64 = 10
+            while i < line.len() && is_space(line.byte(i)) { i += 1 }
+            return path_after(line, i)
+        }
+    }
+    ""
+}
+
+/// The word that ends just before `at`, ignoring spaces.
+fn word_before(text: str, at: u64) -> str {
+    let i = at
+    while i > 0 && is_space(text.byte(i - 1)) { i -= 1 }
+    path_before(text, i)
+}
+
+/// A declaration without its body, on one line. Struct and enum bodies are kept.
+fn signature(text: str, from: u64, kind: Kind) -> str {
+    let keep_body = kind == .Struct || kind == .Enum
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let i = from
+    let limit = std.num.min(text.len(), from + 4000)
+    while i < limit {
+        let b = text.byte(i)
+        if b == '/' && i + 1 < limit && text.byte(i + 1) == '/' {
+            while i < limit && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '\n' && depth == 0 {
+            let next = i + 1
+            while next < limit && is_space(text.byte(next)) { next += 1 }
+            let word = path_after(text, next)
+            if !(word == "needs" || word == "fails" || word == "requires" || word == "ensures" || word == "where") { break }
+        }
+        if b == '{' && depth == 0 && !keep_body {
+            let word = word_before(text, i)
+            if !(word == "needs" || word == "fails" || word == "from") { break }
+        }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if (b == ')' || b == ']' || b == '}') && depth > 0 { depth -= 1 }
+        if is_space(b) {
+            if out.len() > 0 && !is_space(out.view_of()[out.len() - 1]) { out.push_byte(' ') }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+        if keep_body && b == '}' && depth == 0 { break }
+    }
+    let whole = out.to_str() ?? { return "" }
+    whole.trim()
+}

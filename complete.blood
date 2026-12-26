@@ -1,0 +1,395 @@
+/// Completion and call help, worked out from the symbol index and the text around the cursor.
+///
+/// Types are read from what the source says (`x: T`, `let x = T.new()`, `let x = T { .. }`), not
+/// inferred. When that isn't enough, nothing is offered: `blood lsp` has the real type checker.
+namespace auga
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Function, Method, Field, Variable, Type, Enum, Variant, Trait, Module, Constant, Keyword }
+
+@derive(Eq, Show)
+pub struct Item { pub label: str, pub sort: Sort, pub detail: str, pub doc: str }
+
+@derive(Eq, Show)
+pub struct Help { pub label: str, pub doc: str, pub params: Vec<str>, pub active: u64 }
+
+const KEYWORDS: str = "assert break catch const continue defer else enum errdefer fail fails false fn for fork if impl in is layer let linear loop match move mut namespace needs priv provide pub return scope service struct test trait true try type where while with_timeout"
+
+const PRELUDE: str = "Map Option Ordering Result Set Vec"
+
+/// The first symbol called exactly `path`. Files listed later win, so open buffers go last.
+fn lookup(index: Vec<Symbol>, path: str) -> Option<u64> {
+    let i = index.len()
+    while i > 0 {
+        i -= 1
+        if index[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// Resolves `name` as code inside `space` would: innermost namespace outwards, then `std`.
+fn resolve(index: Vec<Symbol>, space: str, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    let scope = space.clone()
+    while !scope.is_empty() {
+        if lookup(index, join_path(scope, name)) is .Some(at) { return .Some(at) }
+        scope = parent_of(scope)
+    }
+    if lookup(index, name) is .Some(at) { return .Some(at) }
+    lookup(index, "std.${name}")
+}
+
+/// `str` and the number types keep their methods in a `std` module instead of on a type.
+fn method_home(index: Vec<Symbol>, space: str, type_name: str) -> str {
+    if type_name == "str" { return "std.text" }
+    if type_name == "Vec" || type_name == "Map" || type_name == "Set" || type_name == "Option" || type_name == "Result" {
+        return "std.${type_name}"
+    }
+    let at = resolve(index, space, type_name) ?? { return "" }
+    index[at].path.clone()
+}
+
+/// The type a signature returns, without its generics.
+pub fn return_type(sig: str) -> str {
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i + 2 < sig.len() {
+        let b = sig.byte(i)
+        if b == '(' { depth += 1 }
+        if b == ')' && depth > 0 { depth -= 1 }
+        if depth == 0 && b == '-' && sig.byte(i + 1) == '>' { return type_at(sig, i + 2) }
+        i += 1
+    }
+    ""
+}
+
+/// The type written at `from`, after any `mut`, `move` or `view`.
+fn type_at(text: str, from: u64) -> str {
+    let i = from
+    loop {
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        if i < text.len() && text.byte(i) == '[' { return "Vec" }
+        let word = path_after(text, i)
+        if word == "mut" || word == "move" || word == "view" { i += word.len(); continue }
+        return word
+    }
+}
+
+/// `(name, type)` for each field in a struct signature. Private ones only when `inside` its module.
+pub fn fields_of(sig: str, inside: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = sig.find("{") ?? { return out }
+    let depth: u64 = 0
+    while i < sig.len() {
+        let b = sig.byte(i)
+        if b == '{' || b == '(' || b == '[' { depth += 1 }
+        if (b == '}' || b == ')' || b == ']') && depth > 0 { depth -= 1 }
+        if b == ':' && depth == 1 {
+            let name = path_before(sig, i)
+            let hidden = !inside && word_before(sig, i - name.len()) == "priv"
+            if !name.is_empty() && !hidden { out.push((name, type_at(sig, i + 1))) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The variants in an enum signature.
+pub fn variants_of(sig: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = sig.find("{") ?? { return out }
+    let depth: u64 = 0
+    let ready = false
+    while i < sig.len() {
+        let b = sig.byte(i)
+        if b == '{' || b == '(' {
+            depth += 1
+            ready = depth == 1
+        } else if b == '}' || b == ')' {
+            if depth > 0 { depth -= 1 }
+        } else if b == ',' && depth == 1 {
+            ready = true
+        } else if ready && is_ident(b) {
+            let name = path_after(sig, i)
+            i += name.len()
+            out.push(move name)
+            ready = false
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Where the top-level item that holds the cursor starts, so names from other items stay out.
+fn item_start(src: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        i -= 1
+        let b = src.byte(i)
+        if (i == 0 || src.byte(i - 1) == '\n') && !is_space(b) && b != '}' && b != '/' { return i }
+    }
+    0
+}
+
+/// The declared or evident type of a local called `name`, or "".
+fn local_type(index: Vec<Symbol>, space: str, src: str, end: u64, name: str) -> str {
+    let from = item_start(src, end)
+    let i = end
+    while i > from {
+        i -= 1
+        if !src.matches_at(i, name) || (i > 0 && (is_ident(src.byte(i - 1)) || src.byte(i - 1) == DOT)) { continue }
+        let j = i + name.len()
+        if j >= end || is_ident(src.byte(j)) { continue }
+        while j < end && src.byte(j) == ' ' { j += 1 }
+        if j + 1 >= end { continue }
+        if src.byte(j) == ':' { return type_at(src, j + 1) }
+        if src.byte(j) != '=' || src.byte(j + 1) == '=' { continue }
+        let word = word_before(src, i)
+        if word != "let" { continue }
+        j += 1
+        while j < end && src.byte(j) == ' ' { j += 1 }
+        if j >= end { return "" }
+        if src.byte(j) == QUOTE { return "str" }
+        if src.byte(j) == '[' { return "Vec" }
+        let value = path_after(src, j)
+        let k = j + value.len()
+        if k < end && src.byte(k) == '<' { k = (src.find_from(">", k) ?? { return "" }) + 1 }
+        while k < end && src.byte(k) == ' ' { k += 1 }
+        if k < end && src.byte(k) == '{' { return value }
+        if k < end && src.byte(k) == '(' {
+            let at = callee(index, space, src, j, value) ?? { return "" }
+            let made = return_type(index[at.symbol].sig)
+            return full_type(index, parent_of(index[at.symbol].path), made)
+        }
+        return ""
+    }
+    ""
+}
+
+/// `name` as a full path when the index knows it, so it still resolves outside its own module.
+fn full_type(index: Vec<Symbol>, space: str, name: str) -> str {
+    if name == "str" || name == "Vec" || name == "Map" || name == "Set" || name == "Option" || name == "Result" { return name.clone() }
+    let at = resolve(index, space, name) ?? { return name.clone() }
+    index[at].path.clone()
+}
+
+/// The type of a receiver such as `req` or `req.header`, or "".
+fn receiver_type(index: Vec<Symbol>, space: str, src: str, end: u64, path: str) -> str {
+    let parts = path.split(".")
+    let found = local_type(index, space, src, end, parts[0])
+    for i in 1..parts.len() {
+        if found.is_empty() { return "" }
+        let at = resolve(index, space, found) ?? { return "" }
+        let next = ""
+        for f in fields_of(index[at].sig, true) {
+            if f.0 == parts[i] { next = full_type(index, parent_of(index[at].path), f.1) }
+        }
+        found = next
+    }
+    found
+}
+
+@derive(Copy)
+struct Callee { symbol: u64, bound: bool }
+
+/// The function that `path` calls; `bound` when the text before the last dot is its first argument.
+fn callee(index: Vec<Symbol>, space: str, src: str, at: u64, path: str) -> Option<Callee> {
+    if path.contains(".") {
+        let owner = parent_of(path)
+        let kind = receiver_type(index, space, src, at, owner)
+        if !kind.is_empty() {
+            let home = method_home(index, space, kind)
+            let found = lookup(index, join_path(home, last_segment(path))) ?? { return .None }
+            return .Some(Callee { symbol: found, bound: true })
+        }
+    }
+    let found = resolve(index, space, path) ?? { return .None }
+    if index[found].kind != .Fn { return .None }
+    .Some(Callee { symbol: found, bound: false })
+}
+
+fn sort_of(kind: Kind) -> Sort {
+    match kind {
+        .Fn => .Function
+        .Struct => .Type
+        .Enum => .Enum
+        .Trait => .Trait
+        .Alias => .Type
+        .Const => .Constant
+        .Service => .Trait
+        .Layer => .Type
+    }
+}
+
+struct Items { list: Vec<Item>, seen: Set<str> }
+
+fn Items.add(mut out: Items, move item: Item) {
+    if item.label.is_empty() { return }
+    if out.seen.insert(item.label.clone()) { out.list.push(move item) }
+}
+
+/// Whether `s` can be called with a dot on a value whose methods live in `home`.
+fn takes(s: Symbol, home: str) -> bool {
+    if s.kind != .Fn { return false }
+    let first = params_of(s.sig)
+    if first.is_empty() { return false }
+    let colon = first[0].find(":") ?? { return false }
+    let kind = last_segment(type_at(first[0], colon + 1))
+    if home == "std.text" { kind == "str" } else { kind == last_segment(home) }
+}
+
+/// Everything directly under `home`; deeper paths are offered as the module that leads to them.
+fn children(index: Vec<Symbol>, home: str, methods: bool, mut out: Items) {
+    let prefix = "${home}."
+    for s in index {
+        if !s.path.starts_with(prefix) { continue }
+        let from = prefix.len()
+        let dot = s.path.find_from(".", from) ?? s.path.len()
+        let label = s.path[from..dot].clone()
+        if dot < s.path.len() {
+            if !methods && lookup(index, "$prefix$label") is .None {
+                out.add(Item { label, sort: .Module, detail: "", doc: "" })
+            }
+            continue
+        }
+        if methods && !takes(s, home) { continue }
+        let sort = if methods { Sort.Method } else { sort_of(s.kind) }
+        out.add(Item { label, sort, detail: s.sig.clone(), doc: s.doc.clone() })
+    }
+}
+
+/// Names introduced by `let`, `for` or a parameter before the cursor.
+fn locals(src: str, end: u64, mut out: Items) {
+    let i = item_start(src, end)
+    while i < end {
+        if !is_ident(src.byte(i)) { i += 1; continue }
+        let word = path_after(src, i)
+        let next = i + word.len()
+        if next >= end { break }
+        if word == "let" || word == "for" {
+            while next < end && src.byte(next) == ' ' { next += 1 }
+            let name = path_after(src, next)
+            if name != "mut" && next + name.len() < end { out.add(Item { label: name, sort: .Variable, detail: "", doc: "" }) }
+        } else if src.byte(next) == ':' && !word.contains(".") {
+            out.add(Item { label: word.clone(), sort: .Variable, detail: type_at(src, next + 1), doc: "" })
+        }
+        i = std.num.max(next, i + 1)
+    }
+}
+
+fn plain(index: Vec<Symbol>, space: str, src: str, start: u64, mut out: Items) {
+    locals(src, start, mut out)
+    let scope = space.clone()
+    while !scope.is_empty() {
+        children(index, scope, false, mut out)
+        scope = parent_of(scope)
+    }
+    for word in KEYWORDS.split(" ") { out.add(Item { label: word.clone(), sort: .Keyword, detail: "", doc: "" }) }
+    for word in PRELUDE.split(" ") { out.add(Item { label: word.clone(), sort: .Type, detail: "std.$word", doc: "" }) }
+    for s in index {
+        let dot = s.path.find(".") ?? { continue }
+        let root = s.path[0..dot]
+        if !out.seen.contains_str(root) { out.add(Item { label: root.clone(), sort: .Module, detail: "", doc: "" }) }
+    }
+}
+
+/// What to offer at byte `at` of `src`.
+pub fn complete(index: Vec<Symbol>, src: str, at: u64) -> Vec<Item> {
+    let out = Items { list: [], seen: Set.new() }
+    if locate(src, at).place != .Code { return [] }
+    let space = namespace_of(src)
+    let path = path_before(src, at)
+    let start = at - path.len()
+    if !path.contains(".") {
+        plain(index, space, src, start, mut out)
+        return move out.list
+    }
+    let owner = parent_of(path)
+    if owner.is_empty() {
+        // `.Some` and friends; after `)` or `]` this is a call chain, whose type we don't know.
+        if start > 0 && (src.byte(start - 1) == ')' || src.byte(start - 1) == ']') { return [] }
+        for v in ["Some", "None", "Ok", "Err"] { out.add(Item { label: v.clone(), sort: .Variant, detail: "", doc: "" }) }
+        return move out.list
+    }
+    let kind = receiver_type(index, space, src, start, owner)
+    if !kind.is_empty() {
+        if resolve(index, space, kind) is .Some(found) {
+            let inside = join_path(space, "").starts_with(join_path(parent_of(index[found].path), ""))
+            for f in fields_of(index[found].sig, inside) { out.add(Item { label: f.0.clone(), sort: .Field, detail: f.1.clone(), doc: "" }) }
+        }
+        let home = method_home(index, space, kind)
+        if !home.is_empty() { children(index, home, true, mut out) }
+        return move out.list
+    }
+    if resolve(index, space, owner) is .Some(found) {
+        if index[found].kind == .Enum {
+            for v in variants_of(index[found].sig) { out.add(Item { label: v.clone(), sort: .Variant, detail: "", doc: "" }) }
+        }
+    }
+    let scope = space.clone()
+    while !scope.is_empty() {
+        children(index, join_path(scope, owner), false, mut out)
+        scope = parent_of(scope)
+    }
+    children(index, owner, false, mut out)
+    children(index, "std.$owner", false, mut out)
+    move out.list
+}
+
+/// Each parameter as written, without the ones in nested brackets being split.
+pub fn params_of(sig: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = sig.find("(") ?? { return out }
+    i += 1
+    let from = i
+    let depth: u64 = 0
+    while i < sig.len() {
+        let b = sig.byte(i)
+        let arrow = b == '>' && sig.byte(i - 1) == '-'
+        if (b == ')' && depth == 0) || (b == ',' && depth == 0) {
+            let one = sig[from..i].trim()
+            if !one.is_empty() { out.push(move one) }
+            if b == ')' { break }
+            from = i + 1
+        } else if b == '(' || b == '[' || b == '{' || b == '<' {
+            depth += 1
+        } else if (b == ')' || b == ']' || b == '}' || (b == '>' && !arrow)) && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// The signature of the call around the cursor.
+pub fn help(index: Vec<Symbol>, src: str, at: u64) -> Option<Help> {
+    let here = locate(src, at)
+    if here.place == .Comment { return .None }
+    let i = here.open.len()
+    while i > 0 {
+        i -= 1
+        let open = here.open[i]
+        if open.byte == '{' { return .None }
+        if open.byte != '(' { continue }
+        let end = open.at
+        if end > 0 && src.byte(end - 1) == '>' {
+            let depth: u64 = 0
+            while end > 0 {
+                end -= 1
+                if src.byte(end) == '>' { depth += 1 }
+                if src.byte(end) == '<' { depth -= 1 }
+                if depth == 0 { break }
+            }
+        }
+        let path = path_before(src, end)
+        if path.is_empty() { continue }
+        let start = end - path.len()
+        if word_before(src, start) == "fn" { return .None }
+        let found = callee(index, namespace_of(src), src, start, path) ?? { return .None }
+        let s = index[found.symbol].clone()
+        let active = open.commas + (if found.bound { 1 } else { 0 })
+        return .Some(Help { label: s.sig.clone(), doc: s.doc.clone(), params: params_of(s.sig), active })
+    }
+    .None
+}
