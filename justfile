@@ -9,7 +9,7 @@ check:
     cd editors/auga-lsp && cargo check
 
 build:
-    blood build -o auga
+    blood build program.main -o auga
 
 # Puts `auga` where the Zed extension looks for it
 install: build
@@ -29,7 +29,7 @@ release-macos tag:
     cd "$dir/src"
     blood check --all-errors
     blood test
-    blood build -o auga
+    blood build program.main -o auga
     COPYFILE_DISABLE=1 tar --no-xattrs -czf ../auga-macos-arm64.tar.gz auga LICENSE
     cd ..
     gh release download {{tag}} -R aoprisan/auga -p SHA256SUMS.txt

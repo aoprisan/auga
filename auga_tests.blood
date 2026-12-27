@@ -719,3 +719,56 @@ test "an editor that can't be asked to watch isn't" {
     let _ = handle(mut state, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///p\"}}") { _root => on_disk("") }
     assert handle(mut state, "{\"method\":\"initialized\",\"params\":{}}") { _root => on_disk("") } is .None
 }
+
+/// What `about` says of the name at `needle` in a file beside the sample, and the text where it is declared.
+fn explained(src: str, needle: str) -> (str, str, str) {
+    let files: Map<str, str> = Map.new()
+    files.insert("/p/cart.blood", SHOP.clone())
+    files.insert("/p/here.blood", src.clone())
+    let a = about(sample_with(src), files, "/p/here.blood", src.find(needle) ?? 0) ?? { return ("", "", "") }
+    let place = if a.place is .Some(f) { "${f.path} ${(files.get_cloned(f.path) ?? "")[f.from..f.to]}" } else { "" }
+    (a.text, a.doc, place)
+}
+
+test "about tells what a name means and where it is declared" {
+    let src = """
+namespace shop.cart
+
+fn use_it(line: Line, all: Vec<Line>) -> u64 {
+    let țara = 1
+    let first = line.item
+    let state: State = .Void(2)
+    all.push(line)
+    let sum = line.total(3)
+    line.qty + sum
+}
+"""
+    assert explained(src, "line.item") == ("line: shop.cart.Line", "", "/p/here.blood line")
+    assert explained(src, "all.push") == ("all: std.Vec<shop.cart.Line>", "", "/p/here.blood all")
+    assert explained(src, "qty +") == ("qty: u64", "", "/p/cart.blood qty")
+    assert explained(src, "total(3") == ("fn Line.total(l: Line, tax: u64) -> u64 needs { Rates } fails { Bad }", "Totals a line.", "/p/cart.blood total")
+    assert explained(src, "push(").0 == "fn std.Vec.push<T>(mut v: Vec<T>, move x: T)" && explained(src, "push(").2 == ""
+    assert explained(src, "State = ").2 == "/p/cart.blood State"
+    assert explained(src, "namespace") == ("", "", "")
+    assert explained("", "x") == ("", "", "")
+}
+
+test "a symbol knows where its name stands" {
+    let seen: u64 = 0
+    for s in sample().list {
+        if s.origin != "/p/cart.blood" || s.kind == .Impl { continue }
+        let name = last_segment(s.path)
+        assert SHOP[s.at..SHOP.len()].starts_with(name)
+        seen += 1
+    }
+    assert seen > 5
+}
+
+test "a project shows text that isn't saved" {
+    let p = Project { index: sample(), files: Map.new() }
+    p.show("/p/new.blood", "namespace shop.cart\n\nfn fresh() {}\n")
+    assert lookup(p.index, "shop.cart.fresh") is .Some(_)
+    p.show("/p/new.blood", "namespace shop.cart\n\nfn other() {}\n")
+    assert lookup(p.index, "shop.cart.fresh") is .None && lookup(p.index, "shop.cart.other") is .Some(_)
+    assert p.files.get_cloned("/p/new.blood") is .Some(_) && lookup(p.index, "shop.cart.Line") is .Some(_)
+}

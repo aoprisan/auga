@@ -4,6 +4,19 @@ namespace auga
 /// What was read from disk: every known declaration, and the text of the project's own files by path.
 pub struct Project { pub index: Index, pub files: Map<str, str> }
 
+/// Takes `src`, such as text that isn't saved yet, for the file at `path`.
+pub fn Project.show(mut p: Project, path: str, src: str) {
+    p.index = with_source(p.index, path, src)
+    p.files.insert(path.clone(), src.clone())
+}
+
+/// The index with the declarations of `src` for those it had from `path`.
+fn with_source(index: Index, path: str, src: str) -> Index {
+    let list = [s.clone() for s in index.list if s.origin != path]
+    read_source(src, path, mut list)
+    Index.new(move list)
+}
+
 pub struct State {
     pub index: Index,
     pub files: Map<str, str>,
@@ -226,9 +239,7 @@ fn rename_edits(state: State, params: std.json.Value) -> std.json.Value fails { 
 /// Replaces what the index knows about one file with what the editor shows.
 fn refresh(mut state: State, uri: str, src: str) {
     let path = path_of(uri)
-    let list = [s.clone() for s in state.index.list if s.origin != path]
-    read_source(src, path, mut list)
-    state.index = Index.new(move list)
+    state.index = with_source(state.index, path, src)
     if !path.is_empty() { state.files.insert(path, src.clone()) }
     state.docs.insert(uri.clone(), src.clone())
 }

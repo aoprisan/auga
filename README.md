@@ -18,9 +18,15 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 
 `editors/auga-lsp` is a second extension with `auga` alone, for use beside another extension that provides the Blood language. It downloads the latest release when `auga` isn't on PATH. Install one of the two, not both. It isn't published yet.
 
+## Use it as a library
+
+A Blood editor can call `auga` without LSP, as [stafr](https://github.com/aoprisan/stafr) does. `load` reads a project, `Project.show` adds unsaved text, and `complete`, `help`, `references`, `rename` and `about` answer from it. Positions are bytes.
+
+`load` reports files it can't read on stderr. A program that draws on the terminal should provide `std.sys.Stdio.Null` around it.
+
 ## Release
 
-1. Set the version in `package.blood`, `server.blood`, both `extension.toml` files and both `Cargo.toml` files.
+1. Set the version in both `package.blood` files, `server.blood`, both `extension.toml` files and both `Cargo.toml` files.
 2. Push a tag such as `v0.1.0`. `.github/workflows/release.yml` builds Linux x86-64 and arm64, and makes a draft release.
 3. On a Mac with Apple Silicon, `just release-macos v0.1.0` adds the macOS file.
 4. Look at the draft and publish it. The extension finds published releases only.
@@ -51,7 +57,9 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 | `infer.blood` | The type of an expression or local |
 | `project.blood` | Finds the toolchain and the project's files |
 | `server.blood` | LSP messages; no I/O |
-| `main.blood` | stdin and stdout |
+| `serve.blood` | stdin and stdout |
+| `about.blood` | What a name means and where it is declared, for the library only |
+| `program` | The `auga` program, which only starts `serve.blood` |
 | `editors/auga-lsp` | A Zed extension with `auga` alone, which can download it |
 | `editors/zed` | The Zed extension: Blood's official queries, tasks, and a small Rust launcher |
 

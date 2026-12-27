@@ -1,6 +1,5 @@
+/// What `auga` knows about Blood code, as a library. The language server is in `program`.
 Package {
     name: "auga"
     version: "0.1.0"
-    toolchain: "0.0.23"
-    entry: "auga.main"
 }

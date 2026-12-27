@@ -1,0 +1,13 @@
+/// `auga`: completion, call help, find references and rename for Blood, beside `blood lsp`. Speaks LSP on stdin and stdout.
+///
+/// Apart from the library, because a package that others fetch may not reach the host by itself.
+namespace program
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        auga.serve() catch {
+            std.sys.IoError { .. } => 1
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("auga: message was not UTF-8"); 1 }
+        }
+    }
+}

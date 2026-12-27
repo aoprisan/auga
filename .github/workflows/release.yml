@@ -43,7 +43,7 @@ jobs:
           BLOOD_CPU: ${{ matrix.name == 'linux-arm64' && 'generic' || '' }}
         run: |
           if [ -z "$BLOOD_CPU" ]; then unset BLOOD_CPU; fi
-          blood build -o auga
+          blood build program.main -o auga
       - name: It answers
         run: |
           body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'

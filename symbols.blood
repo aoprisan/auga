@@ -11,7 +11,10 @@ pub struct Symbol {
     pub kind: Kind,
     pub sig: str,
     pub doc: str,
+    /// The file it is read from, or `std` or `pkg`.
     pub origin: str,
+    /// The byte where the last part of its name starts in that file. 0 for what has no name or no source.
+    pub at: u64 = 0,
 }
 
 pub fn Symbol.name(s: Symbol) -> str { last_segment(s.path) }
@@ -42,7 +45,7 @@ fn is_modifier(word: str) -> bool {
     word == "pub" || word == "priv" || word == "linear" || word == "shareable" || word == "extern" || word == "default"
 }
 
-struct Head { kind: Kind, name: str, from: u64 }
+struct Head { kind: Kind, name: str, from: u64, name_at: u64 }
 
 /// Reads `@derive(..) pub linear struct Name` and reports where the signature starts.
 fn head(line: str) -> Option<Head> {
@@ -68,7 +71,7 @@ fn head(line: str) -> Option<Head> {
         while i < n && is_space(line.byte(i)) { i += 1 }
         let name = path_after(line, i)
         if name.is_empty() { return .None }
-        return .Some(Head { kind, name, from })
+        return .Some(Head { kind, name, from, name_at: i })
     }
 }
 
@@ -131,7 +134,7 @@ pub fn read_source(text: str, origin: str, mut into: Vec<Symbol>) {
             owner = if (h.kind == .Service || h.kind == .Trait) && !body.ends_with("}") { path.clone() } else { "" }
         }
         let sig = signature(text, here + h.from, h.kind)
-        into.push(Symbol { path, kind: h.kind, sig, doc: doc.clone(), origin: origin.clone() })
+        into.push(Symbol { path, kind: h.kind, sig, doc: doc.clone(), origin: origin.clone(), at: here + h.name_at + h.name.len() - last_segment(h.name).len() })
         doc = ""
     }
 }

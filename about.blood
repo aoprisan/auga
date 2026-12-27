@@ -1,0 +1,41 @@
+/// What a name means and where it is declared, for editors that use this package as a library. The
+/// server doesn't offer it, because `blood lsp` does.
+namespace auga
+
+/// `text` is a declaration on one line, such as `qty: u64` or a function's signature. `place` is where
+/// it stands in the project, or `None` for what comes from `std` or a package.
+@derive(Eq, Show)
+pub struct About { pub text: str, pub doc: str, pub place: Option<Found> }
+
+/// What the name at byte `at` of `files[path]` means, or `None` when that isn't evident.
+pub fn about(index: Index, files: Map<str, str>, path: str, at: u64) -> Option<About> {
+    let p = Page.new(files.get_cloned(path) ?? { return .None })
+    let i = name_token(p, at) ?? { return .None }
+    let known = Known.new()
+    let keys = p.keys(index, mut known, i)
+    if keys.is_empty() { return .None }
+    let name = p.text(i)
+    let place: Option<Found> = .None
+    for found in references(index, files, path, at) { if found.declares { place = .Some(found.clone()); break } }
+    if is_local(p.roles[i]) { return .Some(About { text: typed(name, p.local_type(index, mut known, p.roles[i].id)), doc: "", place }) }
+    let key = keys[0].clone()
+    if (try key.find("#")) is .Ok(hash) {
+        let owner = key[0..hash].clone()
+        let home = lookup(index, owner) ?? { return .Some(About { text: name, doc: "", place }) }
+        let text = if index.list[home].kind == .Enum { "${last_segment(owner)}.$name" } else { typed(name, field_type(index, home, name)) }
+        return .Some(About { text, doc: "", place })
+    }
+    let found = lookup(index, key) ?? { return .None }
+    .Some(About { text: index.list[found].sig.clone(), doc: index.list[found].doc.clone(), place })
+}
+
+fn field_type(index: Index, home: u64, name: str) -> str {
+    for f in struct_fields(index, bare_type(index.list[home])) { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// `name: type`, or only the name when nothing is known of the type.
+fn typed(name: str, ty: str) -> str {
+    // Type parameters are marked with `'`.
+    if ty.is_empty() || ty == "_" { name.clone() } else { "$name: ${ty.replace("'", "")}" }
+}
