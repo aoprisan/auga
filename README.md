@@ -21,8 +21,9 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 ## Release
 
 1. Set the version in `package.blood`, `server.blood`, both `extension.toml` files and both `Cargo.toml` files.
-2. Push a tag such as `v0.1.0`. `.github/workflows/release.yml` builds macOS arm64 and Linux x86-64 and arm64, and makes a draft release.
-3. Look at the draft and publish it. The extension finds published releases only.
+2. Push a tag such as `v0.1.0`. `.github/workflows/release.yml` builds Linux x86-64 and arm64, and makes a draft release.
+3. On a Mac with Apple Silicon, `just release-macos v0.1.0` adds the macOS file.
+4. Look at the draft and publish it. The extension finds published releases only.
 
 ## How it works
 
