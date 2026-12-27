@@ -129,7 +129,8 @@ pub fn read_source(text: str, origin: str, mut into: Vec<Symbol>) {
             continue
         }
         if !top && (owner.is_empty() || h.kind != .Fn) { doc = ""; continue }
-        let path = if top { join_path(space, h.name) } else { join_path(owner, h.name) }
+        // `layer shop.Rates.Fixed` in `shop` has its whole path already.
+        let path = if !top { join_path(owner, h.name) } else if !space.is_empty() && h.name.starts_with("${space}.") { h.name.clone() } else { join_path(space, h.name) }
         if top {
             owner = if (h.kind == .Service || h.kind == .Trait) && !body.ends_with("}") { path.clone() } else { "" }
         }

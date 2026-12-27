@@ -1,0 +1,122 @@
+/// Renames of what a project declares, over its files.
+namespace auga
+
+const OTHER: str = "namespace shop.desk\n\nfn ț(l: shop.cart.Line) -> u64 {\n    let shop.cart.Line { qty, .. } = l\n    l.total(1) + l.qty + qty // qty 🛒\n}\n\nfn state(s: shop.cart.State) -> bool { s is .Open }\n"
+
+fn shop(more: str) -> Project {
+    let p = Project { index: sample(), files: Map.new() }
+    for (path, src) in [("/p/cart.blood", SHOP.clone()), ("/p/b.blood", OTHER.clone()), ("/p/c.blood", more.clone())] { p.show(path, src) }
+    p
+}
+
+/// What the files are once the name after `mark` in `/p/cart.blood` is `name`, or why not.
+fn spread(p: Project, path: str, mark: str, name: str) -> str {
+    let src = p.files.get_cloned(path) ?? ""
+    let at = (src.find(mark) ?? 0) + mark.len()
+    let all = rename_in(p, path, at, name) catch { Refused { why } => { return why } }
+    let out = ""
+    for f in all { out.push("${f.path}: ${apply(p.files.get_cloned(f.path) ?? "", f.edits)}") }
+    out
+}
+
+test "a field gets its new name in every file, also where it is a shorthand" {
+    let out = spread(shop(""), "/p/cart.blood", "Line { pub ", "count")
+    assert out.contains("pub struct Line { pub count: u64") && out.contains("l.count * tax") && out.contains("Line { count: qty }")
+    assert out.contains("Line { count: qty, .. } = l") && out.contains("l.total(1) + l.count + qty // qty 🛒")
+}
+
+test "a method, a type, a variant and a function too" {
+    let p = shop("namespace shop\nfn f(l: cart.Line) -> u64 { cart.Line.total(l, 2) + l.total(3) }\n")
+    let out = spread(p, "/p/cart.blood", "fn Line.", "sum")
+    assert out.contains("fn Line.sum(l") && out.contains("cart.Line.sum(l, 2) + l.sum(3)") && out.contains("l.sum(1) + l.qty")
+    let out = spread(p, "/p/cart.blood", "pub struct ", "Row")
+    assert out.contains("struct Row {") && out.contains("fn Row.total(l: Row") && out.contains("-> Row { Row { qty } }") && out.contains("shop.cart.Row { qty, .. }") && out.contains("cart.Row.total(l, 2)")
+    let out = spread(p, "/p/cart.blood", "enum State { ", "Ready")
+    assert out.contains("State { Ready, Paid") && out.contains("s is .Ready")
+    let out = spread(p, "/p/cart.blood", "priv fn ", "aid")
+    assert out.contains("priv fn aid(a: Map") && !out.contains("/p/b.blood")
+    assert spread(p, "/p/cart.blood", "priv fn ", "helper") == ""
+}
+
+test "refuses what it can't be sure of" {
+    // A value of an unknown type may have the same field, unless nothing else has one.
+    let unsure = "namespace x\nfn f() { g().qty }\n"
+    assert spread(shop(unsure), "/p/cart.blood", "Line { pub ", "count").contains("g().count")
+    let also = "namespace x\nstruct Box { qty: u8 }\nfn f() { g().qty }\n"
+    assert spread(shop(also), "/p/cart.blood", "Line { pub ", "count") == "auga can't tell what `qty` means in c.blood, line 3"
+    let foreign = shop(unsure)
+    foreign.unread = ["elsewhere"]
+    assert spread(foreign, "/p/cart.blood", "Line { pub ", "count").contains("can't tell")
+    let p = shop("namespace shop.cart\n@derive(std.Json)\npub struct Wire { pub id: u64 }\n@derive(Eq, std.Show) struct Plain { a: u64 }\npub fn main() {}\n")
+    assert spread(p, "/p/c.blood", "Wire { pub ", "key").contains("attribute") && spread(p, "/p/c.blood", "struct ", "W").contains("attribute")
+    assert spread(p, "/p/c.blood", "Plain { ", "b").contains("struct Plain { b: u64 }")
+    assert spread(p, "/p/c.blood", "pub fn ", "start").contains("manifest")
+    assert spread(p, "/p/cart.blood", "    fn ", "now").contains("service")
+    assert spread(p, "/p/b.blood", "l.total(1) + l.", "ț").contains("isn't a valid name")
+}
+
+test "refuses names that are taken, there or where it is used" {
+    let p = shop("namespace shop.cart\nfn caller(twin: u64) -> u64 { helper(Map.new(), twin) }\n")
+    assert spread(p, "/p/cart.blood", "Line { pub ", "item").contains("already declared there")
+    assert spread(p, "/p/cart.blood", "enum State { ", "Void").contains("already declared there")
+    assert spread(p, "/p/cart.blood", "fn Line.", "new").contains("already declared there")
+    assert spread(p, "/p/cart.blood", "priv fn ", "caller").contains("already declared there")
+    assert spread(p, "/p/cart.blood", "priv fn ", "twin").contains("already means something else")
+    assert spread(p, "/p/cart.blood", "priv fn ", "shop").contains("package or namespace")
+    assert spread(p, "/p/cart.blood", "priv fn ", "Helper").contains("small letter") && spread(p, "/p/cart.blood", "priv fn ", "match").contains("keyword")
+    // `Vec` is what the others here mean by it.
+    assert spread(shop("namespace shop.cart\nfn g(x: Vec<u8>) {}\n"), "/p/cart.blood", "pub struct ", "Vec").contains("already means something else")
+}
+
+test "locals still work, and it says whether a rename can be done" {
+    let p = shop("")
+    assert spread(p, "/p/cart.blood", "tax: u64) -> u64 needs { Rates } fails { Bad } {\n    l.qty * ", "rate").contains("Line.total(l: Line, rate: u64)")
+    let src = p.files.get_cloned("/p/b.blood") ?? ""
+    let at = src.find("total") ?? 0
+    assert (try can_rename_in(p, "/p/b.blood", at)) is .Ok(.Some(range)) && range == (at, at + 5)
+    assert (try can_rename_in(p, "/p/b.blood", src.find("u64") ?? 0)) is .Err(_)
+    assert (try can_rename_in(p, "/p/nu", 0)) is .Err(_) && (try can_rename_in(p, "/p/b.blood", src.find("->") ?? 0)) is .Ok(.None)
+}
+
+test "names that an attribute, a deriver or a package has stay as they are" {
+    let p = shop("namespace w\n@deriver(make, uses: [Aid])\npub trait T { fn t() }\npub struct Aid { word: str }\nfn make() -> str { r\"Aid { word: 1 }\" }\nfn all() {}\nfn std() {}\n")
+    assert spread(p, "/p/c.blood", "struct ", "Help").contains("attribute") || spread(p, "/p/c.blood", "struct ", "Help").contains("deriver")
+    assert spread(p, "/p/c.blood", "Aid { ", "text").contains("deriver")
+    assert spread(p, "/p/c.blood", "\nfn all() {}\nfn ", "x").contains("package") && spread(p, "/p/c.blood", "1 }\" }\nfn ", "every").contains("keyword")
+    assert spread(shop(""), "/p/cart.blood", "priv fn ", "all").contains("keyword")
+}
+
+test "brackets that do not match stop it" {
+    assert spread(shop("namespace shop.cart\nfn g(l: Line) -> u64 { (l.qty }\n"), "/p/cart.blood", "Line { pub ", "count").contains("partner")
+}
+
+test "a layer and a method on a type from elsewhere are found by their paths" {
+    let p = shop("namespace w\npub service S default S.None { fn go() }\npub layer w.S.None: S { fn go() {} }\nfn f() { provide { S.None, w.S.None } { S.go() } }\npriv fn std.Vec.twice(v: Vec<u8>) -> u64 { 2 }\nfn g(a: X) { a.b().twice() }\n")
+    let out = spread(p, "/p/c.blood", "layer w.S.", "Still")
+    assert out.contains("default S.Still {") && out.contains("layer w.S.Still: S") && out.contains("{ S.Still, w.S.Still }")
+    assert spread(p, "/p/c.blood", "fn std.Vec.", "double").contains("a.b().double()")
+}
+
+test "fields that stand apart by lines have shorthands too" {
+    let src = "namespace shop.cart\nfn f(qty: u64, item: Item) -> Line {\n    Line {\n        qty\n        item: item\n    }\n}\n"
+    assert spread(shop(src), "/p/cart.blood", "Line { pub ", "count").contains("        count: qty\n        item: item\n")
+    assert spread(shop(src), "/p/c.blood", "fn f(", "n").contains("        qty: n\n        item: item\n")
+}
+
+test "a local after two dots isn't a field" {
+    let src = "namespace shop.cart\nfn f(text: str) -> str {\n    let start = 1u64\n    let qty = 2u64\n    g((Line { qty: 1 }, text[start..qty].trim(text[start..qty])))\n}\n"
+    let out = spread(shop(src), "/p/cart.blood", "Line { pub ", "count")
+    assert out.contains("g((Line { count: 1 }, text[start..qty].trim(text[start..qty])))")
+}
+
+test "a field named like a clause ends a condition" {
+    let src = "namespace shop.cart\nfn f(a: Span) {\n    while at < a.from { at += 1 }\n    let qty = 2u64\n    g((Line { qty: 1 }, text[1..qty]))\n}\n"
+    assert spread(shop(src), "/p/cart.blood", "Line { pub ", "count").contains("g((Line { count: 1 }, text[1..qty]))")
+}
+
+test "named arguments that build a struct are its fields" {
+    let src = "namespace w\nstruct Opts { wide: bool, tall: bool }\nstruct View<M> { z: M }\nfn View.box<M>(v: View<M>, o: Opts) {}\nfn View.other(v: View<u8>, wide: bool) {}\nfn bare(wide: bool) {}\nfn f(v: View<u8>) {\n    v.box<u8>(wide: true, tall: false)\n    bare(wide: true)\n}\n"
+    let out = spread(shop(src), "/p/c.blood", "Opts { ", "broad")
+    assert out.contains("v.box<u8>(broad: true, tall: false)") && out.contains("bare(wide: true)") && out.contains("{ broad: bool,")
+    assert spread(shop(src.replace("v.box<u8>", "g().box")), "/p/c.blood", "Opts { ", "broad").contains("can't tell what `wide` means in c.blood, line 8")
+}

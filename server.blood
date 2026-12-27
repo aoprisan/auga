@@ -2,7 +2,12 @@
 namespace auga
 
 /// What was read from disk: every known declaration, and the text of the project's own files by path.
-pub struct Project { pub index: Index, pub files: Map<str, str> }
+pub struct Project {
+    pub index: Index,
+    pub files: Map<str, str>,
+    /// The packages in the manifests of which nothing is known.
+    pub unread: Vec<str> = [],
+}
 
 /// Takes `src`, such as text that isn't saved yet, for the file at `path`.
 pub fn Project.show(mut p: Project, path: str, src: str) {
@@ -21,13 +26,15 @@ pub struct State {
     pub index: Index,
     pub files: Map<str, str>,
     pub docs: Map<str, str>,
+    /// As in `Project`.
+    pub unread: Vec<str>,
     pub stopping: bool,
     /// The project's folder, and whether the editor lets us ask it to watch the files there.
     pub root: str,
     pub watches: bool,
 }
 
-pub fn State.new() -> State { State { index: Index.new([]), files: Map.new(), docs: Map.new(), stopping: false, root: "", watches: false } }
+pub fn State.new() -> State { State { index: Index.new([]), files: Map.new(), docs: Map.new(), unread: [], stopping: false, root: "", watches: false } }
 
 const INVALID_REQUEST: i64 = -32600
 const NOT_FOUND: i64 = -32601
@@ -210,7 +217,8 @@ fn range_of(from: Spot, to: Spot) -> std.json.Value {
 fn prepare_rename(state: State, params: std.json.Value) -> std.json.Value fails { Refused } {
     let src = state.docs.get_cloned(str_at(params, "textDocument.uri")) ?? { return .Null }
     let cursor = offset(src, u64_at(params, "position.line"), u64_at(params, "position.character"))
-    let found = can_rename(state.index, src, cursor)? ?? { return .Null }
+    let path = path_of(str_at(params, "textDocument.uri"))
+    let found = (if path.is_empty() { can_rename(state.index, src, cursor)? } else { can_rename_in(project_of(state), path, cursor)? }) ?? { return .Null }
     let from = spot_at(src, Spot { at: 0, line: 0, column: 0 }, found.0)
     range_of(from, spot_at(src, from, found.1))
 }
@@ -219,9 +227,27 @@ fn rename_edits(state: State, params: std.json.Value) -> std.json.Value fails { 
     let uri = str_at(params, "textDocument.uri")
     let src = state.docs.get_cloned(uri) ?? { return .Null }
     let cursor = offset(src, u64_at(params, "position.line"), u64_at(params, "position.character"))
+    let name = str_at(params, "newName")
+    let path = path_of(uri)
+    let files = std.json.object()
+    if path.is_empty() {
+        files.push(uri, edits_of(src, rename(state.index, src, cursor, name)?))
+    } else {
+        for f in rename_in(project_of(state), path, cursor, name)? {
+            files.push(uri_of(state, f.path), edits_of(state.files.get_cloned(f.path) ?? "", f.edits))
+        }
+    }
+    let o = std.json.object()
+    o.push("changes", std.json.ObjectBuilder.finish(move files))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+fn project_of(state: State) -> Project { Project { index: state.index.clone(), files: state.files.clone(), unread: state.unread.clone() } }
+
+fn edits_of(src: str, edits: Vec<Edit>) -> std.json.Value {
     let items: Vec<std.json.Value> = []
     let here = Spot { at: 0, line: 0, column: 0 }
-    for e in rename(state.index, src, cursor, str_at(params, "newName"))? {
+    for e in edits {
         let from = spot_at(src, here, e.from)
         here = spot_at(src, from, e.to)
         let o = std.json.object()
@@ -229,11 +255,7 @@ fn rename_edits(state: State, params: std.json.Value) -> std.json.Value fails { 
         o.push("newText", text(e.text))
         items.push(std.json.ObjectBuilder.finish(move o))
     }
-    let files = std.json.object()
-    files.push(uri, list(move items))
-    let o = std.json.object()
-    o.push("changes", std.json.ObjectBuilder.finish(move files))
-    std.json.ObjectBuilder.finish(move o)
+    list(move items)
 }
 
 /// Replaces what the index knows about one file with what the editor shows.
@@ -247,6 +269,7 @@ fn refresh(mut state: State, uri: str, src: str) {
 /// Takes over what was read from disk, except where the editor has a file open: what it shows counts.
 fn adopt(mut state: State, move project: Project) {
     state.files = move project.files
+    state.unread = move project.unread
     let open: Set<str> = Set.new()
     for uri in state.docs.keys_view() { let _ = open.insert(path_of(uri)) }
     let list = [s.clone() for s in project.index.list if !open.contains(s.origin)]

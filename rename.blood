@@ -214,7 +214,8 @@ fn mentions(text: str, name: str) -> bool {
     }
 }
 
-fn check_name(old: str, name: str) -> () fails { Refused } {
+/// Refuses what can't be a name, or would mean something else.
+fn check_spelling(old: str, name: str) -> () fails { Refused } {
     let valid = !name.is_empty() && is_letter(name.byte(0))
     for i in 0..name.len() { if !is_letter(name.byte(i)) && !is_digit(name.byte(i)) { valid = false } }
     if !valid { fail Refused { why: "`$name` isn't a valid name" } }
@@ -224,6 +225,10 @@ fn check_name(old: str, name: str) -> () fails { Refused } {
     // `for std in ..` compiles to code that needs the real one.
     if name == "std" { fail Refused { why: "`std` is the standard library" } }
     if old.contains("#") { fail Refused { why: "auga can't rename `$old`" } }
+}
+
+fn check_name(old: str, name: str) -> () fails { Refused } {
+    check_spelling(old, name)?
     // The case decides what a name is in a pattern.
     let upper = name.byte(0) >= 'A' && name.byte(0) <= 'Z'
     let was = old.byte(0) >= 'A' && old.byte(0) <= 'Z'

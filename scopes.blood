@@ -429,7 +429,8 @@ fn open_brace(mut r: Reader, i: u64, f: u64) {
         return
     }
     if frame.mode == .Is { set_mode(mut r, f, .Plain) }
-    if one_of(r.src, last, "needs fails from") && frame.head != .Nothing {
+    // `while at < f.from {` ends in a field's name.
+    if one_of(r.src, last, "needs fails from") && !is_mark(token_before(r, i, 2), '.') && frame.head != .Nothing {
         push_frame(mut r, i, .Group, r.live.len(), NOWHERE)
         return
     }
@@ -628,7 +629,9 @@ fn read_name(mut r: Reader, i: u64, f: u64) {
     if frame.shape == .Payload && is_mark(next, ':') { mark(mut r, i, .Hidden, NOWHERE, NOWHERE); return }
     if frame.shape == .Literal && is_mark(next, ':') { mark(mut r, i, .Label, NOWHERE, frame.start); return }
     if frame.shape == .Group && is_mark(next, ':') && (first || is_mark(last, '(')) { mark(mut r, i, .Hidden, NOWHERE, NOWHERE); return }
-    let open = if frame.shape == .Literal && first && ends { frame.start } else { NOWHERE }
+    // Fields may stand apart by lines alone.
+    let begins = first || (token_at(r, i).fresh && ends_value(r.src, last))
+    let open = if frame.shape == .Literal && begins && (ends || (next.fresh && next.tok == .Name)) { frame.start } else { NOWHERE }
     match find_local(r, i, 0) {
         .Some(id) => mark(mut r, i, .Use, id, open)
         .None => mark(mut r, i, .Free, NOWHERE, open)

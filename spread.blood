@@ -1,0 +1,372 @@
+/// Rename of what a project declares, in all of its files: functions, methods, types, constants, fields and
+/// variants. Like `rename`, it refuses when it can't tell what a name means.
+namespace auga
+
+/// The edits in one file, in order.
+@derive(Eq, Show)
+pub struct FileEdits { pub path: str, pub edits: Vec<Edit> }
+
+/// What is being renamed, by the ways in which it can be written.
+@derive(Copy, Eq, Show)
+enum Sense {
+    /// A function, type, constant and so on, under its namespace.
+    Named,
+    Method,
+    Field,
+    Variant,
+}
+
+/// The declaration that the name under the cursor belongs to.
+@derive(Eq, Show)
+struct Wanted { key: str, name: str, sense: Sense }
+
+/// Words that start an expression with a block, though they can be names.
+const SYNTAX: str = "all race"
+
+const UNKNOWN: str = "auga can't tell what this name means"
+
+fn page_of(p: Project, path: str) -> Page fails { Refused } {
+    Page.new(p.files.get_cloned(path) ?? { fail Refused { why: "auga hasn't read this file" } })
+}
+
+/// Where the name at byte `at` of a file is, if it can be renamed, or `None` when there is no name.
+pub fn can_rename_in(p: Project, path: str, at: u64) -> Option<(u64, u64)> fails { Refused } {
+    let here = page_of(p, path)?
+    let i = name_token(here, at) ?? { return .None }
+    if is_local(here.roles[i]) { return can_rename(p.index, here.src, at)? }
+    let w = wanted(p, here, i)?
+    let _ = uses(p, pages_with(p, w.name, ""), w)?
+    .Some((here.list[i].from, here.list[i].to))
+}
+
+/// The edits that give what is named at byte `at` of a file the name `name` everywhere.
+pub fn rename_in(p: Project, path: str, at: u64, name: str) -> Vec<FileEdits> fails { Refused } {
+    let here = page_of(p, path)?
+    let i = name_token(here, at) ?? { fail Refused { why: UNKNOWN.clone() } }
+    if is_local(here.roles[i]) {
+        let edits = rename(p.index, here.src, at, name)?
+        return if edits.is_empty() { [] } else { [FileEdits { path: path.clone(), edits }] }
+    }
+    let w = wanted(p, here, i)?
+    if w.name == name { return [] }
+    check_spelling(w.name, name)?
+    if has_word(SYNTAX, name) { fail Refused { why: "`$name` is a keyword" } }
+    if is_upper(here.list[i]) != (name.byte(0) >= 'A' && name.byte(0) <= 'Z') {
+        fail Refused { why: "`$name` must start with a ${if is_upper(here.list[i]) { "capital" } else { "small letter" }}, as `${w.name}` does" }
+    }
+    let pages = pages_with(p, w.name, name)
+    // The code that a deriver makes is in its strings.
+    for (_, page) in pages {
+        if page.src.contains("@deriver(") && quotes(page, w.name) { fail Refused { why: "a deriver may use the name `${w.name}`" } }
+    }
+    let found = uses(p, pages, w)?
+    check_free(p, pages, w, name)?
+    let all: Vec<FileEdits> = []
+    for k in 0..pages.len() {
+        let page: view Page = pages[k].1
+        let edits: Vec<Edit> = []
+        for u in found[k] {
+            let t = page.list[u.0]
+            edits.push(Edit { from: t.from, to: t.to, text: if u.1 { "$name: ${w.name}" } else { name.clone() } })
+        }
+        if !edits.is_empty() { all.push(FileEdits { path: pages[k].0.clone(), edits }) }
+    }
+    check_meaning(p, pages, found, all, w, name)?
+    all
+}
+
+/// The files that spell one of two names. An empty one is in none.
+fn pages_with(p: Project, a: str, b: str) -> Vec<(str, Page)> {
+    let out: Vec<(str, Page)> = []
+    for path in p.files.keys_view() {
+        let src = p.files.get_cloned(path) ?? { continue }
+        if src.contains(a) || (!b.is_empty() && src.contains(b)) { out.push((path.clone(), Page.new(src))) }
+    }
+    out
+}
+
+/// What token `i` stands for, if the project declares it and nothing outside the code may depend on its name.
+fn wanted(p: Project, here: Page, i: u64) -> Wanted fails { Refused } {
+    let name = here.text(i)
+    if here.roles[i].what == .Operation || here.roles[i].what == .Hidden { fail Refused { why: "`$name` belongs to a service, a layer or a trait, whose functions auga doesn't rename" } }
+    let keys = here.keys(p.index, mut Known.new(), i)
+    if keys.is_empty() { fail Refused { why: UNKNOWN.clone() } }
+    let key = keys[0].clone()
+    let places: Vec<(Page, u64)> = []
+    for (_, page) in pages_with(p, name, "") {
+        let known = Known.new()
+        for k in 0..page.list.len() {
+            if !spells(page.src, page.list[k], name) || !page.keys(p.index, mut known, k).contains(key) { continue }
+            if page.declares(k, key) { places.push((page.clone(), k)) }
+        }
+    }
+    if places.is_empty() { fail Refused { why: "`$name` isn't declared in this project" } }
+    if places.len() > 1 { fail Refused { why: "`$name` is declared more than once" } }
+    let (page, k) = (places[0].0.clone(), places[0].1)
+    if page.roles[k].what == .Operation { fail Refused { why: "`$name` belongs to a service or trait, whose functions auga doesn't rename" } }
+    if name == "main" { fail Refused { why: "a manifest may name `main`" } }
+    check_attributes(page, k, name)?
+    let what = page.roles[k].what
+    let inner = k > 0 && page.is_dot(k - 1)
+    let sense: Sense = if what == .Field { .Field } else if what == .Variant { .Variant } else if inner { .Method } else { .Named }
+    // Such as `all { a, b }`, which isn't a call.
+    if has_word(KEYWORDS, name) || has_word(SYNTAX, name) { fail Refused { why: "`$name` is a keyword too" } }
+    if sense == .Named { check_no_root(p.index, name)? }
+    Wanted { key, name, sense }
+}
+
+/// Whether there is a declaration with just this path.
+fn resolves_exactly(index: Index, path: str) -> bool { lookup(index, path) is .Some(_) }
+
+/// Derives that make code only, not text that others read. `Show` is for people.
+const QUIET: str = "Eq Show Copy Ord Hash Default"
+
+/// Refuses if an attribute of the declaration at token `i` may use its name, such as for a wire format.
+fn check_attributes(p: Page, i: u64, name: str) -> () fails { Refused } {
+    let first = item_token(p, i)
+    if spells(p.src, p.list[first], "extern") { fail Refused { why: "code in other languages may use the name `$name`" } }
+    let end = next_item(p, i)
+    // Those above it, each at the start of a line.
+    while first > 0 {
+        let before = item_token(p, first - 1)
+        if !is_mark(p.list[before], '@') || closing_of(p, before) != first { break }
+        first = before
+    }
+    for k in first..end {
+        if spells(p.src, p.list[k], "extern") { fail Refused { why: "code in other languages may use the name `$name`" } }
+        if !is_mark(p.list[k], '@') { continue }
+        let quiet = k + 2 < end && spells(p.src, p.list[k + 1], "derive") && is_mark(p.list[k + 2], '(')
+        if quiet {
+            let to = closing(p, k + 2)
+            let words = p.src[p.list[k + 2].to..p.list[to - 1].from].clone()
+            for one in words.split(",") {
+                let word = one.trim()
+                if word.starts_with("std.") { word = word[4..word.len()].clone() }
+                if !word.is_empty() && !has_word(QUIET, word) { quiet = false }
+            }
+        }
+        if !quiet { fail Refused { why: "an attribute here may use the name `$name`" } }
+    }
+}
+
+fn has_word(words: str, word: str) -> bool {
+    for w in words.split(" ") { if w == word { return true } }
+    false
+}
+
+/// The token after the attribute that starts at token `i`.
+fn closing_of(p: Page, i: u64) -> u64 {
+    let k = i + 1
+    while k + 2 < p.list.len() && p.is_dot(k + 1) { k += 2 }
+    k += 1
+    if k < p.list.len() && is_mark(p.list[k], '(') { closing(p, k) } else { k }
+}
+
+/// The tokens to change in each of `pages`, and whether each is a shorthand such as `qty` in `Line { qty }`
+/// that has to be written out.
+fn uses(p: Project, pages: Vec<(str, Page)>, w: Wanted) -> Vec<Vec<(u64, bool)>> fails { Refused } {
+    let out: Vec<Vec<(u64, bool)>> = []
+    // What else could be meant where a type isn't known. Counted once it matters.
+    let rivals: Option<bool> = .None
+    let takers = if w.sense == .Field { takers_of(p.index, parent_of(w.key.replace("#", "."))) } else { [] }
+    for (path, page) in pages {
+        let known = Known.new()
+        let here: Vec<(u64, bool)> = []
+        for i in 0..page.list.len() {
+            if !spells(page.src, page.list[i], w.name) { continue }
+            let role = page.roles[i]
+            let keys = page.keys(p.index, mut known, i)
+            let short = is_local(role) && role.open != NOWHERE
+            if keys.contains(w.key) {
+                if !is_balanced(page, 0, page.list.len()) { fail Refused { why: "a bracket in ${last_part(path)} has no partner" } }
+                // What a deriver or another attribute says may be in text that becomes code.
+                if in_attribute(page, i) { fail Refused { why: "an attribute uses the name `${w.name}`" } }
+                here.push((i, short))
+                continue
+            }
+            if short && keys.len() == 2 || !short && !keys.is_empty() { continue }
+            if callee_of(page, i) is .Some(callee) {
+                if in_attribute(page, i) || !takers.any({ t => last_segment(t) == page.text(callee) }) { continue }
+                let called = page.keys(p.index, mut known, callee)
+                if called.is_empty() { fail unsure(w, path, page, i) }
+                if takers.any({ t => called.contains(t) }) { here.push((i, false)) }
+                continue
+            }
+            if !may_mean(page, i, w) { continue }
+            if rivals is .None { rivals = .Some(w.sense == .Named || has_rivals(p, pages, w)) }
+            if rivals ?? true {
+                fail unsure(w, path, page, i)
+            }
+            // Nothing else has this name.
+            here.push((i, short))
+        }
+        out.push(here)
+    }
+    out
+}
+
+fn unsure(w: Wanted, path: str, p: Page, i: u64) -> Refused {
+    Refused { why: "auga can't tell what `${w.name}` means in ${last_part(path)}, line ${std.text.count(p.src[0..p.list[i].from], "\n") + 1}" }
+}
+
+/// The functions that take the struct `path`. A call may write its fields out as named arguments.
+fn takers_of(index: Index, path: str) -> Vec<str> {
+    [s.path.clone() for s in index.list if s.kind == .Fn && mentions(s.sig, last_segment(path)) && signature_of(index, s).params.any({ ty => head_of(ty) == path })]
+}
+
+/// The name before the bracket that the named argument at token `i` is in.
+fn callee_of(p: Page, i: u64) -> Option<u64> {
+    if p.roles[i].what != .Hidden || i + 1 >= p.list.len() || !is_mark(p.list[i + 1], ':') { return .None }
+    let depth: u64 = 0
+    let k = i
+    while k > 1 {
+        k -= 1
+        let t = p.list[k]
+        if is_mark(t, ')') || is_mark(t, ']') || is_mark(t, '}') { depth += 1 }
+        if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') {
+            if depth > 0 { depth -= 1; continue }
+            if !is_mark(t, '(') { return .None }
+            // Past the type arguments of `f<T>(`.
+            let angle: u64 = 0
+            while k > 0 {
+                k -= 1
+                if is_mark(p.list[k], '>') { angle += 1 } else if is_mark(p.list[k], '<') && angle > 0 { angle -= 1 } else if angle == 0 { break }
+            }
+            return if p.list[k].tok == .Name { .Some(k) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Whether token `i` is in the brackets of an attribute.
+fn in_attribute(p: Page, i: u64) -> bool {
+    for k in item_token(p, i)..i { if is_mark(p.list[k], '@') && closing_of(p, k) > i { return true } }
+    false
+}
+
+fn last_part(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// Whether token `i`, whose meaning isn't known, is written in a way in which `w` can be.
+fn may_mean(p: Page, i: u64, w: Wanted) -> bool {
+    let role = p.roles[i]
+    if role.what == .Hidden || role.what == .Field || role.what == .Variant || role.what == .Operation { return false }
+    let dotted = i > 0 && p.is_dot(i - 1)
+    if role.what == .Other { return !in_namespace_line(p, i) }
+    match w.sense {
+        // A path to it is always known, and it is never found through a value.
+        .Named => role.what == .Free && !dotted,
+        .Method => role.what == .Free && dotted,
+        .Field => role.what == .Label || is_local(role) || (role.what == .Free && dotted),
+        .Variant => role.what == .Free,
+    }
+}
+
+fn in_namespace_line(p: Page, i: u64) -> bool {
+    let k = i
+    while k > 0 && !p.list[k].fresh { k -= 1 }
+    spells(p.src, p.list[k], "namespace")
+}
+
+/// Whether anything but `w` could follow a dot, or stand in a struct's braces, with its name.
+fn has_rivals(p: Project, pages: Vec<(str, Page)>, w: Wanted) -> bool {
+    // Something may come from a package that isn't in the index.
+    if !p.unread.is_empty() { return true }
+    for s in p.index.list {
+        // The fields and variants here are below, as signatures may be cut short.
+        if s.kind != .Fn && p.files.contains(s.origin) { continue }
+        if s.kind == .Fn && s.path != w.key && last_segment(s.path) == w.name && w.sense != .Variant && resolves_exactly(p.index, parent_of(s.path)) { return true }
+        if s.kind == .Struct && w.sense != .Variant { for f in fields_of(s.sig, true) { if f.0 == w.name { return true } } }
+        if s.kind == .Enum && w.sense != .Field && variants_of(s.sig).contains(w.name) { return true }
+    }
+    for (_, page) in pages {
+        for i in 0..page.list.len() {
+            let what = page.roles[i].what
+            if !spells(page.src, page.list[i], w.name) || page.keys(p.index, mut Known.new(), i).contains(w.key) { continue }
+            // Also a method on a type from elsewhere.
+            let method = what == .Free && i > 0 && page.is_dot(i - 1) && page.declares(i, w.key)
+            if method || what == .Field || what == .Variant || what == .Operation || what == .Hidden { return true }
+        }
+    }
+    false
+}
+
+/// Refuses a name that something next to `w` has already, or that starts paths.
+fn check_free(p: Project, pages: Vec<(str, Page)>, w: Wanted, name: str) -> () fails { Refused } {
+    let key = new_key(w, name)
+    if lookup(p.index, key) is .Some(_) { fail Refused { why: "`$name` is already declared there" } }
+    for (_, page) in pages {
+        for i in 0..page.list.len() {
+            if !spells(page.src, page.list[i], name) { continue }
+            let what = page.roles[i].what
+            if (what == .Field || what == .Variant) && page.keys(p.index, mut Known.new(), i).contains(key) { fail Refused { why: "`$name` is already declared there" } }
+        }
+    }
+    if w.sense == .Named { check_no_root(p.index, name)? }
+}
+
+/// Refuses the name of a package or namespace, which starts paths.
+fn check_no_root(index: Index, name: str) -> () fails { Refused } {
+    for s in index.list { if s.path.starts_with("$name.") { fail Refused { why: "`$name` is the name of a package or namespace too" } } }
+}
+
+fn new_key(w: Wanted, name: str) -> str { "${w.key[0..w.key.len() - w.name.len()]}$name" }
+
+/// `key` once `w` has its new name, which also changes the path of what is inside it.
+fn moved_key(key: str, w: Wanted, to: str) -> str {
+    if key == w.key { return to.clone() }
+    if key.starts_with("${w.key}.") || key.starts_with("${w.key}#") { return "$to${key[w.key.len()..key.len()]}" }
+    key.clone()
+}
+
+/// Whether a string has `name` as a whole word.
+fn quotes(p: Page, name: str) -> bool {
+    for t in p.list { if t.tok == .Text && mentions(p.src[t.from..t.to], name) { return true } }
+    false
+}
+
+/// Refuses unless every use of either name still means the same after the edits.
+fn check_meaning(p: Project, pages: Vec<(str, Page)>, found: Vec<Vec<(u64, bool)>>, all: Vec<FileEdits>, w: Wanted, name: str) -> () fails { Refused } {
+    let taken = Refused { why: "`$name` already means something else where `${w.name}` is used" }
+    let texts: Map<str, str> = Map.new()
+    for f in all { texts.insert(f.path.clone(), apply(p.files.get_cloned(f.path) ?? "", f.edits)) }
+    let list = [s.clone() for s in p.index.list if !texts.contains(s.origin)]
+    for (path, src) in texts.entries() { read_source(src, path, mut list) }
+    let index = Index.new(move list)
+    let to = new_key(w, name)
+    for f in 0..pages.len() {
+        let page: view Page = pages[f].1
+        let after = Page.new(texts.get_cloned(pages[f].0) ?? page.src)
+        // Where each token is now: a shorthand gained two.
+        let now: Vec<u64> = []
+        let changed: Vec<bool> = []
+        let k: u64 = 0
+        let u: u64 = 0
+        for i in 0..page.list.len() {
+            let mine = u < found[f].len() && found[f][u].0 == i
+            if mine {
+                if found[f][u].1 { k += 2 }
+                u += 1
+            }
+            now.push(k)
+            changed.push(mine)
+            k += 1
+        }
+        if k != after.list.len() { fail taken }
+        let before_known = Known.new()
+        let after_known = Known.new()
+        for i in 0..page.list.len() {
+            let old_role = page.roles[i]
+            let role = after.roles[now[i]]
+            if old_role.what != role.what || (is_local(old_role) && role.id != now[old_role.id]) { fail taken }
+            if !spells(page.src, page.list[i], w.name) && !spells(page.src, page.list[i], name) { continue }
+            if is_local(old_role) && now[i] >= 2 && changed[i] { continue }
+            let was: Vec<str> = []
+            for one in page.keys(p.index, mut before_known, i) { was.push(moved_key(one, w, to)) }
+            let is_now = after.keys(index, mut after_known, now[i])
+            // Where only the name told what it is, there is no key.
+            if changed[i] && (is_now.is_empty() || is_now.contains(to)) { continue }
+            if is_local(old_role) { continue }
+            if was != is_now { fail taken }
+        }
+    }
+}

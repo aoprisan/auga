@@ -362,6 +362,9 @@ test "a whole session over stdio" {
         input.push(frame("{\"id\":5,\"method\":\"textDocument/prepareRename\",\"params\":{$here}}"))
         input.push(frame("{\"id\":6,\"method\":\"textDocument/rename\",\"params\":{$here,\"newName\":\"count\"}}"))
         input.push(frame("{\"id\":7,\"method\":\"textDocument/rename\",\"params\":{$here,\"newName\":\"let\"}}"))
+        let twice = "\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":1,\"character\":8}"
+        input.push(frame("{\"id\":8,\"method\":\"textDocument/prepareRename\",\"params\":{$twice}}"))
+        input.push(frame("{\"id\":9,\"method\":\"textDocument/rename\",\"params\":{$twice,\"newName\":\"double\"}}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"textDocument/hover\"}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"))
         input.push(frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
@@ -375,6 +378,10 @@ test "a whole session over stdio" {
         assert out.contains("\"id\":5,\"result\":$range")
         assert out.contains("\"id\":6,\"result\":{\"changes\":{\"file:///p/a.blood\":[{\"range\":$range,\"newText\":\"count\"}]}}")
         assert out.contains("\"id\":7,\"error\":{\"code\":-32803,\"message\":\"`let` is a keyword\"}")
+        // What a file declares is renamed in the others too, also in those that aren't open.
+        assert out.contains("\"id\":8,\"result\":{\"start\":{\"line\":1,\"character\":7}")
+        let there = "\"file:///p/b%20c.blood\":[{\"range\":{\"start\":{\"line\":2,\"character\":12},\"end\":{\"line\":2,\"character\":17}},\"newText\":\"double\"}]"
+        assert out.contains("\"id\":9,\"result\":{\"changes\":{") && out.contains(there)
         assert out.contains("\"id\":\"x\"") && out.contains("-32601")
     }
 }
