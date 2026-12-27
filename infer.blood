@@ -144,7 +144,8 @@ fn Page.value_of(p: Page, index: Index, mut known: Known, i: u64, header: bool) 
         }
         if p.word(a.next, "is") { return p.truth(a.next + 1, i) }
         if p.word(a.next, "catch") && is_mark(p.token(a.next + 1), '{') {
-            a = plain_value(a.ty, bracket_end(p.list, a.next + 1))
+            // An arm tells the type when the value itself doesn't.
+            a = plain_value(if has_type(a.ty) { a.ty } else { p.arm_type(index, mut known, a.next + 1) }, bracket_end(p.list, a.next + 1))
             continue
         }
         if t.tok != .Mark || (t.fresh && t.byte == '-') { return a }
@@ -187,7 +188,13 @@ fn Page.operand(p: Page, index: Index, mut known: Known, i: u64, header: bool) -
 fn Page.operand_at(p: Page, index: Index, mut known: Known, i: u64, header: bool) -> Value {
     if p.any_word(i, "move mut view") { return p.operand(index, mut known, i + 1, header) }
     if p.word(i, "try") {
-        if is_mark(p.token(i + 1), '{') { return plain_value("", i) }
+        if is_mark(p.token(i + 1), '{') {
+            let end = bracket_end(p.list, i + 1)
+            let gives = p.block_type(index, mut known, i + 2, end - 1)
+            if p.word(end, "catch") { return plain_value(gives, end) }
+            let error = p.raised(index, mut known, i + 2, end - 1)
+            return plain_value("std.Result<${or_unknown(gives)}, ${or_unknown(error)}>", end)
+        }
         let v = p.operand(index, mut known, i + 1, header)
         if v.fails != .Yes || v.ty.is_empty() { return plain_value("", v.next) }
         // A `?` in an argument adds errors of its own.
@@ -227,7 +234,8 @@ fn Page.branches(p: Page, index: Index, mut known: Known, i: u64) -> Value {
             let ty = p.block_type(index, mut known, j + 1, end - 1)
             if has_type(ty) { found = ty }
         }
-        if !p.word(end, "else") { return plain_value(found, end) }
+        // Without an `else` at the end it gives nothing.
+        if !p.word(end, "else") { return plain_value(if p.word(at, "if") { "()" } else { found }, end) }
         at = end + 1
         if at >= p.list.len() { return plain_value("", at) }
     }
@@ -246,9 +254,76 @@ fn Page.block_type(p: Page, index: Index, mut known: Known, from: u64, end: u64)
         }
         j = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(p.list, j) } else { j + 1 }
     }
+    if from >= end { return "()" }
     if start >= end { return "" }
+    if p.gives_nothing(start, end) { return "()" }
     let v = p.value_of(index, mut known, start, false)
     if v.next == end { settled(v) } else { "" }
+}
+
+/// Whether the statement from token `i` up to token `end` is a loop, a `let` or the like, or an assignment.
+fn Page.gives_nothing(p: Page, i: u64, end: u64) -> bool {
+    if p.any_word(i, "for while let defer errdefer") { return true }
+    if p.word(i, "assert") && !is_mark(p.token(i + 1), DOT) && !is_mark(p.token(i + 1), '=') { return true }
+    if p.token(i).tok != .Name || p.any_word(i, RESERVED) { return false }
+    let j = i + 1
+    while j < end && !is_mark(p.list[j], '=') {
+        if p.is_dot(j) { j += 2 } else if p.follows(j, '[') { j = bracket_end(p.list, j) } else { return false }
+    }
+    j < end
+}
+
+/// The type that the first telling arm of the `catch` with its brace at token `open` gives, or "".
+fn Page.arm_type(p: Page, index: Index, mut known: Known, open: u64) -> str {
+    let end = bracket_end(p.list, open) - 1
+    let j = open + 1
+    while j < end {
+        let t = p.list[j]
+        if t.tok == .Fat {
+            let close = bracket_end(p.list, j + 1)
+            let ty = if is_mark(p.token(j + 1), '{') { p.block_type(index, mut known, j + 2, close - 1) } else { settled(p.value_of(index, mut known, j + 1, false)) }
+            if has_type(ty) { return ty }
+        }
+        j = if is_mark(t, '(') || is_mark(t, '[') || is_mark(t, '{') { bracket_end(p.list, j) } else { j + 1 }
+    }
+    ""
+}
+
+/// The error that leaves a block with the tokens from `from` up to `end`: `std.tasks.NoError` if none can,
+/// and "" when that is unsure or there are several.
+fn Page.raised(p: Page, index: Index, mut known: Known, from: u64, end: u64) -> str {
+    let found = ""
+    let j = from
+    while j < end {
+        if p.word(j, "fail") { return "" }
+        // A `try` keeps the errors of its block.
+        if p.word(j, "try") && is_mark(p.token(j + 1), '{') { j = bracket_end(p.list, j + 1); continue }
+        if is_mark(p.list[j], '?') {
+            if j == from { return "" }
+            let start = p.chain_start(j - 1) ?? { return "" }
+            let v = p.chain(index, mut known, start, j, false)
+            if v.next != j || v.fails != .Yes || !has_type(v.error) || (!found.is_empty() && found != v.error) { return "" }
+            found = v.error
+        }
+        j += 1
+    }
+    if found.is_empty() { "std.tasks.NoError" } else { found }
+}
+
+fn or_unknown(ty: str) -> str { if ty.is_empty() { "_" } else { ty.clone() } }
+
+/// The value of a `scope`, `with_timeout`, `provide` or `fork` block at token `i`, if there is one.
+fn Page.block_value(p: Page, index: Index, mut known: Known, i: u64) -> Option<Value> {
+    if !p.any_word(i, "scope with_timeout provide fork") { return .None }
+    let open = i + 1
+    if p.word(i, "provide") && is_mark(p.token(open), '{') { open = bracket_end(p.list, open) }
+    if p.any_word(i, "scope with_timeout") && is_mark(p.token(open), '(') { open = bracket_end(p.list, open) }
+    if !p.follows(open, '{') { return .None }
+    let end = bracket_end(p.list, open)
+    let gives = p.block_type(index, mut known, open + 1, end - 1)
+    if !p.word(i, "fork") { return .Some(plain_value(gives, end)) }
+    let error = p.raised(index, mut known, open + 1, end - 1)
+    .Some(plain_value("std.tasks.Task<${or_unknown(gives)}, ${or_unknown(error)}>", end))
 }
 
 /// Whether token `i`, first on its line, continues the statement before it.
@@ -587,6 +662,7 @@ fn Page.primary(p: Page, index: Index, mut known: Known, i: u64, stop: u64, head
         let of = if has_type(v.ty) && v.fails == .No { v.ty } else { "_" }
         return plain_value("std.Vec<$of>", end)
     }
+    if !header && !is_local(p.roles[i]) { if p.block_value(index, mut known, i) is .Some(v) { return v } }
     if t.tok != .Name || p.any_word(i, RESERVED) {
         if p.any_word(i, "true false") { return plain_value("bool", i + 1) }
         return plain_value("", i)

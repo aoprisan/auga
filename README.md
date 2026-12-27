@@ -22,7 +22,7 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 
 ## Limits
 
-- Types follow what is written: annotations, calls, fields, indexing, `?` and `??`, `for` loops, the patterns in `let`, `match` and `is`, closures given to a call, and what `impl` lines say of a trait, such as `T` in `I: std.Iter<T>`. Where that isn't enough, nothing is offered. Among what gets nothing: `fork`, `scope`, the names in a `catch`, and a `.Err` after `try` when the call has more than one kind of error.
+- Types follow what is written: annotations, calls, fields, indexing, `?` and `??`, `for` loops, the patterns in `let`, `match` and `is`, closures given to a call, `scope`, `fork`, `provide` and `try` blocks, and what `impl` lines say of a trait, such as `T` in `I: std.Iter<T>`. Where that isn't enough, nothing is offered. Among what gets nothing: a `match` used as a value, `all` and `race`, the names in a `catch`, and a `.Err` when there is more than one kind of error.
 - Find references is exact for locals. A method or field is found only where the type before the dot is known by the rule above. `.Some`-style variants without their enum's name are found in patterns only.
 - Rename works on locals and parameters only. It refuses with a reason when the new name is taken, when something outside the function may read a parameter's name (an attribute, or a derive on a service), or when the code can't be followed.
 - Files that change outside the editor are read again when the editor says so, as Zed does. One that can't watch files needs a restart of the server after changing branches.

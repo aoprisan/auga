@@ -503,6 +503,57 @@ fn std.text.Char.is_digit(c: std.text.Char) -> bool
 impl std.Iter<std.text.Char> for std.text.Chars
 """
 
+const TASKS: str = """
+struct std.tasks.NoError { priv _uninhabited: () }
+linear struct std.tasks.Task<T, E> { priv inner: u64 }
+fn std.tasks.Task.join<T: ?Discard, E>(move t: Task<T, E>) -> std.Result<T, E> needs { Tasks }
+fn std.tasks.Task.join_ok<T: ?Discard>(move t: Task<T, NoError>) -> T needs { Tasks }
+"""
+
+/// The type of `a` after `body`, in a function that has an order's lines.
+fn type_of_a(body: str) -> str {
+    let all: Vec<Symbol> = []
+    read_sig(STD, "std", mut all)
+    read_sig(TASKS, "std", mut all)
+    read_source(SHOP, "/p/cart.blood", mut all)
+    let p = Page.new("namespace shop.cart\nfn f(lines: Vec<Line>, state: State) {\n$body\n}")
+    let known = Known.new()
+    for i in 0..p.list.len() { if p.word(i, "let") && p.word(i + 1, "a") { return p.local_type(Index.new(move all), mut known, i + 1) } }
+    ""
+}
+
+test "a block gives what its last statement gives" {
+    assert type_of_a("let a = scope { Line.new(1) }") == "shop.cart.Line"
+    assert type_of_a("let a = scope(max_concurrency = 2) { let b = 1u8; b }") == "u8"
+    assert type_of_a("let a = scope { lines.take_at(1)? }.item") == "shop.cart.Item"
+    assert type_of_a("let a = provide { Host, Other } { Line.new(1) }") == "shop.cart.Line"
+    assert type_of_a("let a = with_timeout(d) { true }") == "bool"
+    assert type_of_a("let a = scope { nobody_knows() }") == ""
+    // `scope` and `fork` are ordinary names too.
+    assert type_of_a("let scope = 1u8\nlet a = scope") == "u8"
+}
+
+test "a fork is a task, with the one error it can end with" {
+    assert type_of_a("let a = fork { Line.new(1) }") == "std.tasks.Task<shop.cart.Line, std.tasks.NoError>"
+    assert type_of_a("let a = fork { lines.take_at(1)? }") == "std.tasks.Task<shop.cart.Line, std.NotFound>"
+    assert type_of_a("let a = fork { for l in lines { use(l)? } }") == "std.tasks.Task<(), _>"
+    assert type_of_a("let a = fork { if lines.len() == 2 { fail Bad }; true }") == "std.tasks.Task<bool, _>"
+    assert type_of_a("let a = fork { nobody_knows() }") == "std.tasks.Task<_, std.tasks.NoError>"
+    // What the `try` keeps doesn't leave the fork.
+    assert type_of_a("let a = fork { try { lines.take_at(1)? } catch { _ => Line.new(1) } }") == "std.tasks.Task<shop.cart.Line, std.tasks.NoError>"
+    assert type_of_a("let a = fork { let b = 1u8 }") == "std.tasks.Task<(), std.tasks.NoError>"
+    assert type_of_a("let a = fork { state.count = 2 }") == "std.tasks.Task<(), std.tasks.NoError>"
+    assert type_of_a("let a = fork { if true { Line.new(1) } }") == "std.tasks.Task<(), std.tasks.NoError>"
+}
+
+test "a try block gives its value, or a result without a catch" {
+    assert type_of_a("let a = try { lines.take_at(1)? } catch { _ => return }") == "shop.cart.Line"
+    assert type_of_a("let a = try { lines.take_at(1)? } catch { _ => { return } }\nlet b = a") == "shop.cart.Line"
+    assert type_of_a("let a = try { nobody_knows()? } catch { NotFound {} => return, _ => Line.new(1) }") == "shop.cart.Line"
+    assert type_of_a("let a = try { lines.take_at(1)? }") == "std.Result<shop.cart.Line, std.NotFound>"
+    assert type_of_a("let a = try { nobody_knows()? } catch { _ => return }") == ""
+}
+
 /// Operators over anything that gives items, as a library might have them.
 const FLOW: str = """
 namespace flow
