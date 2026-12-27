@@ -1,0 +1,78 @@
+# Builds `auga` for each platform. A `v*` tag also makes a draft release, which a person publishes.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: macos-arm64 }
+          - { os: ubuntu-24.04, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tag is the version
+        if: github.ref_type == 'tag'
+        run: |
+          grep -qxF "    version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - name: Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check --all-errors
+      - run: blood test
+      - name: Build
+        env:
+          # Processors without the dot product instructions can run it too.
+          BLOOD_CPU: ${{ matrix.name == 'linux-arm64' && 'generic' || '' }}
+        run: |
+          if [ -z "$BLOOD_CPU" ]; then unset BLOOD_CPU; fi
+          blood build -o auga
+      - name: It answers
+        run: |
+          body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
+          printf 'Content-Length: %d\r\n\r\n%s' "${#body}" "$body" | ./auga > answer || true
+          grep -q '"completionProvider"' answer
+      - name: Runs with glibc 2.34 or newer
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T auga | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
+      - run: tar -czf "auga-${{ matrix.name }}.tar.gz" auga LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: auga-${{ matrix.name }}
+          path: auga-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum auga-*.tar.gz > SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" auga-*.tar.gz SHA256SUMS.txt --draft --generate-notes --title "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

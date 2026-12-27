@@ -16,6 +16,14 @@ Needs Blood 0.0.23 and Rust through rustup, which Zed uses to build the extensio
 
 If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path` in its settings.
 
+`editors/auga-lsp` is a second extension with `auga` alone, for use beside another extension that provides the Blood language. It downloads the latest release when `auga` isn't on PATH. Install one of the two, not both. It isn't published yet.
+
+## Release
+
+1. Set the version in `package.blood`, `server.blood`, both `extension.toml` files and both `Cargo.toml` files.
+2. Push a tag such as `v0.1.0`. `.github/workflows/release.yml` builds macOS arm64 and Linux x86-64 and arm64, and makes a draft release.
+3. Look at the draft and publish it. The extension finds published releases only.
+
 ## How it works
 
 `auga` reads `std.sig` and `pkg.sig` from the toolchain your project pins, then your own `.blood` files. Packages are listed only when a manifest names them. It makes no network calls and writes no files.
@@ -43,6 +51,7 @@ If Zed can't find a server, set `lsp.blood.binary.path` or `lsp.auga.binary.path
 | `project.blood` | Finds the toolchain and the project's files |
 | `server.blood` | LSP messages; no I/O |
 | `main.blood` | stdin and stdout |
+| `editors/auga-lsp` | A Zed extension with `auga` alone, which can download it |
 | `editors/zed` | The Zed extension: Blood's official queries, tasks, and a small Rust launcher |
 
 `languages/blood` is based on Anomaly's MIT-licensed Zed files.

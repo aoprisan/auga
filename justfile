@@ -6,6 +6,7 @@ check:
     blood test
     blood lint
     cd editors/zed && cargo check
+    cd editors/auga-lsp && cargo check
 
 build:
     blood build -o auga

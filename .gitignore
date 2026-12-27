@@ -8,6 +8,6 @@
 *.obj
 /auga
 /auga
-/editors/zed/target/
-/editors/zed/grammars/
-/editors/zed/extension.wasm
+/editors/*/target/
+/editors/*/grammars/
+/editors/*/extension.wasm
