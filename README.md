@@ -9,7 +9,7 @@ Completion, call help, find references and rename for [Blood](https://blood-lang
 
 ## Install
 
-Needs Blood 0.0.25 and Rust through rustup, which Zed uses to build the extension.
+Needs Blood 0.0.26 and Rust through rustup, which Zed uses to build the extension.
 
 1. `just install` builds `auga` into `~/.local/bin`.
 2. In Zed, run `zed: install dev extension` and pick `editors/zed`. Remove any other Blood extension first: they share the id `blood`.
