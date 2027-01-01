@@ -1,5 +1,6 @@
-# Builds `auga` for Linux. A `v*` tag also makes a draft release. `just release-macos` adds the macOS
-# file to it from a Mac, since GitHub's macOS machines keep us waiting. Then a person publishes it.
+# Builds `auga` for Linux. A `v*` tag also makes a draft release, or adds the files to the release it has.
+# `just release-macos` adds the macOS file to a draft from a Mac, since GitHub's macOS machines keep us waiting.
+# Then a person publishes it.
 name: release
 
 on:
@@ -71,7 +72,13 @@ jobs:
         with:
           merge-multiple: true
       - run: sha256sum auga-*.tar.gz > SHA256SUMS.txt
-      - run: gh release create "$GITHUB_REF_NAME" auga-*.tar.gz SHA256SUMS.txt --draft --generate-notes --title "$GITHUB_REF_NAME"
+      # A release made on GitHub's page, which also makes the tag, is there already: it only gets the files.
+      - run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" auga-*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" auga-*.tar.gz SHA256SUMS.txt --draft --generate-notes --title "$GITHUB_REF_NAME"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
