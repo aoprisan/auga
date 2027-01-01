@@ -31,6 +31,8 @@ A Blood editor can call `auga` without LSP, as [stafr](https://github.com/aopris
 3. On a Mac with Apple Silicon, `just release-macos v0.1.0` adds the macOS file.
 4. Look at the draft and publish it. The extension finds published releases only.
 
+Or make the release on GitHub's page, with a new tag, in place of steps 2 to 4. Mark it as a pre-release until the workflow has added the Linux files, so that the extension doesn't find it without them. `just release-macos` works on drafts only.
+
 ## How it works
 
 `auga` reads `std.sig` and `pkg.sig` from the toolchain your project pins, then your own `.blood` files. Packages are listed only when a manifest names them. It makes no network calls and writes no files.
