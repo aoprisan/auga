@@ -1,7 +1,7 @@
 id = "blood"
 name = "Blood"
 description = "Blood: highlighting, blood lsp, completion and call help, and run buttons on tests."
-version = "0.1.0"
+version = "0.2.0"
 schema_version = 1
 authors = ["aoprisan"]
 repository = "https://github.com/aoprisan/auga"
