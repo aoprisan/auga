@@ -1,7 +1,7 @@
 id = "auga-lsp"
 name = "Auga"
 description = "Completion, call help, find references and rename for Blood. Needs an extension that provides the Blood language."
-version = "0.1.0"
+version = "0.2.0"
 schema_version = 1
 authors = ["aoprisan"]
 repository = "https://github.com/aoprisan/auga"
