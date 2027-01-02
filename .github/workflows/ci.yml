@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"] # Not for tags: release.yml has those.
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the compiler that workspace.blood pins.
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+      - run: sudo apt-get update && sudo apt-get install -y just
+      # The library, the server and both Zed extensions. Rust is on the machine already.
+      - run: just check
+      - run: just build
+      - name: It answers
+        run: |
+          body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
+          printf 'Content-Length: %d\r\n\r\n%s' "${#body}" "$body" | ./auga > answer || true
+          grep -q '"completionProvider"' answer
